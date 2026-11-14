@@ -66,7 +66,7 @@ ARAMKit 公开 JSON (data.aramkit.cn)
         ▲
         │  app.py（HTTP 服务 127.0.0.1:8765 + 后台线程）
         ├── league.py ── LCU (端口由 lockfile/日志发现) + Live Client Data (2999)
-        ├── vision.py ─ GDI 截屏 → Windows.Media.Ocr → 模糊匹配；`detect_shop` 用关键词判断商店是否打开；`detect_chat`+`parse_chat_picks` 读聊天「已选择了X」广播自动记录本人已选海克斯
+        ├── vision.py ─ GDI 截屏 → Windows.Media.Ocr（行级字高/坐标）→ 判卡前置过滤（字高门槛 + 聊天行 + 横向离散）→ 模糊匹配；`detect_shop` 用关键词判断商店是否打开；`detect_chat`+`parse_chat_picks` 读聊天「已选择了X」广播自动记录本人已选海克斯（排除他人名字）
         ├── window.py ─ Edge/Chrome --app 无边框窗 + Win32 置顶/透明/穿透；`is_game_foreground` 前台守卫
         └── watcher.py ─ 检测客户端进程，监管服务
         ▼
@@ -92,7 +92,7 @@ ARAMKit 公开 JSON (data.aramkit.cn)
 | `datafeed.py` | ARAMKit JSON 客户端：版本发现、缓存、进程内 TTL memo、名称/图标/装备类别与说明文本、索引 |
 | `engine.py` | 海克斯评级（组合/阶段/协同）、敌方阵容画像、出装排序、各件位胜率排行与序贯推荐、实时装备核对、搜索 |
 | `league.py` | LCU 连接（多路径凭据发现）、Live Client Data |
-| `vision.py` | GDI 抓屏、PNG 编码、Windows OCR、`match_augments` 模糊匹配、聊天选取广播解析（`parse_chat_picks`，按召唤师名/英雄名归属本人） |
+| `vision.py` | GDI 抓屏、PNG 编码、Windows OCR（含行级字高/坐标）、`match_augments` 模糊匹配、判卡前置过滤（`split_offer_lines` 字高门槛 + `is_chat_line` 聊天行）、聊天选取广播解析（`parse_chat_picks`，按召唤师名/英雄名归属本人并排除他人名字） |
 | `ocr.ps1` | PowerShell WinRT OCR（优先中文识别器） |
 | `window.py` | 浮窗创建/摆位/折叠/置顶/透明度/点击穿透 |
 | `watcher.py` | 常驻守护、单实例锁(8766)、服务保活、日志 |
@@ -197,6 +197,7 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 | `shopInterval` | `2.0` | 商店状态识别间隔（秒） |
 | `shopGrace` | `4.5` | 商店看不见后仍算"在商店"的宽限，避免翻页/动画时误收 |
 | `offerGrace` | `10.0` | 海克斯卡面消失后仍算"在选海克斯"的宽限 |
+| `offerMinTextH` | `0.011` | 判卡最小字高（屏幕高度比例，1440p≈16px）：低于它的行不参与三选一判定，挡住聊天/计分板小字误读。卡牌漏识别时调到 `0.008` |
 | `autoRecord` | `true` | 聊天「已选择了X」广播自动记入已选海克斯（只记本人，浮窗标「自动」） |
 | `chatRegion` | `[0,0.55,0.32,0.22]` | 聊天识别区域（屏幕比例，框左下聊天框），控制台可调 |
 | `chatInterval` | `3.0` | 聊天识别间隔（秒） |
@@ -229,6 +230,7 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 - `candidates[]`：除原有胜率/评级外，新增 `description`（卡牌原文）、`stageWinRate` / `stageRank` / `stageOk`、`synergyWinRate` / `synergyPartner` / `synergyDelta`、`scoreBase` / `scoreStage` / `scoreSynergy`。
 - 商店识别：`shopOpen`、`shopHit`（命中的关键词）、`shopText`（OCR 原文，调试用）、`shopError`、`shopRegion`。
 - 聊天识别：`autoRecord`（开关）、`chatRegion`、`chatText`（OCR 原文，调试用）、`chatError`；`selectedAugments[].auto` 标记该已选是否来自聊天广播自动记录。
+- 识图统计（第十一轮）：`ocrMeta`（`lines` 行数 / `kept` 判卡行数 / `maxH` 最大字高 / `minH` 门槛 / `chat`·`stack` 挡掉行数 / `dropped[]` 被挡掉的海克斯名与原因 `chat|small|stack`）、`offerMinTextH`（门槛像素）。
 - `build`：新增 `profile`（敌方画像与建议）、`next` / `owned` / `offPlan` / `progress`（实时装备核对）、`slotRanking`（各分件位置候选）、`picks`（按实际已出成品数推进的下一件前三）、`counters[]`（针对性备选）。`picks` 规则：已出成品数（`final && acq=shop && price>=900`，含成装鞋）决定「第 N 件」；排除已买、样本 <800、非商店成品、已有鞋子时的其它鞋；按原始胜率排序；`route` 标记表示真实购买路线里紧随已出装备的接法，仅作标签、不改排序。
 
 
@@ -257,6 +259,9 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 | 浮窗把浏览器里的「搜索」当成商店打开 | 截屏抓到的是前台浏览器，不是游戏 | `window.is_game_foreground()`：前台不是 `RiotWindowClass` / 标题不像 LoL 时，OCR 与智能折叠全部跳过 |
 | 点浮窗时面板莫名收起 | 浮窗成了前台窗口，智能判定以为「离开了游戏」 | 非游戏前台时智能状态冻结，不改窗口、不改 token |
 | LCU 抖动导致刚弹出就被收成胶囊 | phase 瞬间 `None` 被当成离开对局 | 仅在 `autoCloseOverlay` 且 `None` 持续 >15s 才清识别状态并关窗 |
+| 聊天框里别人的海克斯被当成我的三选一 | 名字与卡牌名**完全同字**，旧口径只看文本（0.95 分档容许 3 个多余字符），第十轮多帧投票还会把不同帧的两条广播合并成 2 张卡 | 第十一轮：字高门槛 + 横向离散（同列竖排整组丢）+ 聊天行过滤，见 `vision.split_offer_lines` / `OFFER_MIN_SPREAD` |
+| 同英雄对阵时对手的选取被记成我的 | 归属只看英雄名/称号，ARAM 可能双方同英雄 | `parse_chat_picks(..., others=...)` 传入其它玩家召唤师名，行内出现别人名字直接跳过 |
+| 改完 `ocr.ps1` 后 OCR 全空但没报错 | UTF-8 无 BOM 的 .ps1 被 PS 5.1 按 GBK 解析，中文注释吞掉行尾换行使 `try {` 丢失 → ParserError 只打到 stderr | 脚本加 UTF-8 BOM；`_run_ps` 在 stdout 为空且非零退出时回显 stderr |
 
 ---
 
@@ -275,6 +280,8 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 10. **阶段默认按「已选数量 + 1」推断**：OCR 漏识别或手动加错会让阶段偏移，控制台可手动指定 1~4。
 11. **智能展开依赖屏幕识别**：识别间隔 2s，关闭商店后最多约 6s 才收回胶囊；海克斯卡面消失后最多约 10s 收回。属有意留的宽限，避免翻页/动画时反复伸缩。
 12. **自动记录已选依赖聊天可见**：游戏设置里关掉聊天显示、或广播已淡出时记不到；默认 `chatRegion` 按 1440p 左下聊天框取，其它分辨率微调后用「聊天识别测试」验证。记不到时手动添加兜底，功能不受影响。
+13. **判卡字高门槛是按 1440p 实测定的**（HUD/聊天小字 10.5~14px，门槛 16px）。若改了分辨率或游戏 UI 缩放到卡牌标题也低于门槛，会表现为「卡面在但不弹」，控制台 `[忽略]` 行能直接看到，把 `offerMinTextH` 调到 `0.008` 即可。
+14. **`region` 不要框得太窄**：横向离散判据要求 2~3 个命中分行；只框到一张卡时本来也无法构成三选一。
 
 ---
 
@@ -379,6 +386,19 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
   2 空帧清票防回魂、计分板帧不污染进行中一轮、超窗旧票不并入）；`_apply_offer_frame` 集成 8 例（换轮立即清、手动空画面清、超 25s 兜底清）。
   `py_compile` 全量通过。取舍：次强命中 2 帧复现的阈值（0.8）若真机出现持续性短行贴纸误弹，调 `OfferTracker.WEAK`/`PROMOTE_FRAMES` 即可。
 
+**2026-11-14 第十一轮（聊天框里别人的海克斯被当成我的三选一）**
+- 用户反馈：海克斯会误读**别人发在聊天框里的海克斯**。现场日志复现：16:05:10 / 16:06:02 两次「识别到海克斯：旋转至胜 / 亮出你的剑」——前者是盖伦的专属海克斯、后者是菲奥娜（本人英雄）的，本局本人实际选的是「你摸不到 / 暗影疾奔」。即两条**别人的**聊天广播拼成了一次假三选一，浮窗自动展开。
+- 根因：聊天广播「XX (英雄) 已选择了YYY」里，海克斯名字与大写卡牌名**完全同字**，旧口径只看文本；第一轮 0.95 分档又容许「名字 + 最多 3 个多余字符」（`len(ln) <= len(name)+3`），OCR 把广播裁成「…亮出你的剑.」这种短行时照样 0.95；第十轮的多帧投票还会把**不同帧**的两条广播合并成 2 张卡，正好落进「2~3 张即采纳」。
+- 修复（两道与文本无关的判据，不再靠猜字符串）：
+  1. **字高门槛**：`ocr.ps1` 新增 `-Json`，输出每行的 `text/x/y/w/h`（放大 2 倍后的像素，`scale` 字段标明倍数）；`vision.run_ocr_lines()` 还原成原图像素。`vision.split_offer_lines()` 丢掉字高 < `offerMinTextH × 屏幕高`（默认 0.011，1440p≈16px）的行。实测 1440p 下 HUD/聊天小字 10.5~14px，卡牌标题是它的两倍以上。
+  2. **横向离散**：三选一三张卡是横向并排；聊天/计分板/事件列表的名字都在同一列竖排。命中行横向跨度 < `OFFER_MIN_SPREAD`（0.20）时整组丢弃 —— 即使聊天字号被调大也过不去。
+  3. 内容兜底：`vision.is_chat_line()` 丢掉含「已选择了 / 击杀了 / 已阵亡 / 投降…」或行首时间的行。
+- 顺带修归属：`parse_chat_picks()` 新增 `others`（Live Client Data 里同局其它玩家的召唤师名），行内出现别人的名字一律不算我选的 —— ARAM 可能同英雄对阵，只靠英雄名归属会把对手的选取记成自己的。
+- 诊断：`/api/state` 新增 `ocrMeta`（行数 / 判卡行数 / 最大字高 / 门槛 / 被挡掉的名字与原因）与 `offerMinTextH`；控制台 OCR 原文下方多一行 `[识图]`、被挡掉时多一行 `[忽略]`；日志里同帧只记一次「忽略非卡面命中：X（小字 13px）/ Y（聊天行），门槛 16px」。
+- 坑：`ocr.ps1` 用 UTF-8 无 BOM 时 Windows PowerShell 5.1 按 GBK 解析，中文注释可能把行尾换行吞掉导致 `try {` 被吃、整脚本 ParserError（本次踩到，报错指向 `} catch {`）。已给 `ocr.ps1` 加 UTF-8 BOM。另：`_run_ps` 现在会把 stderr 一并报出来，脚本解析失败不再显示成「识别不到东西」。
+- 验证：22 用例全过 —— 聊天整行/聊天折行只剩名字 → 零候选；三张大字卡 → 全保留；卡面+聊天同框 → 只留卡；同列三行 → 整组丢弃；两张并排 → 保留；连续 4 帧聊天小字经多帧投票仍不采纳；归属 3 例（只记本人 / 不传 others 会误记同英雄对手 / 别人名字包含我的名字时不误伤）；真实截图 bbox 链路（9 行，10.5~21.5px）。`py_compile` 全量 + 内联 JS `node --check` + 发行版 runtime 导入均通过，发行 zip 同步重建（49 文件 / 10.8MB）。
+- 待真机复核：门槛 15.8px 是按 HUD 小字实测定的，若真机出现「卡面明明在、却不弹」，看控制台 `[忽略]` 行是否把卡名当成小字挡了，把 `data/config.json` 的 `offerMinTextH` 降到 `0.008` 即可。
+
 
 ---
 
@@ -392,7 +412,8 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 | 浮窗一闪就没 | 确认 `autoCloseOverlay=false`；看 `data/watcher.log` |
 | 海克斯没识别 | 看控制台「OCR 识别原文」；点「刷新」/「重新识别」会立即重认一遍；微调 `region`；或手动添加 |
 | 识别结果不更新/还是旧卡 | 第十轮已联动：「刷新」会重同步数据并重新识别；换卡/重随后旧卡面最多 1~2 个识别周期（约 2.5~5s）内被换掉；仍残留就看 `ocrText` 是否一直读不到新卡名 |
-| 没三选一却展开显示海克斯 | 第七轮单帧口径 + 第十轮多帧投票已收紧；仍出现就看控制台 OCR 原文里是什么文字撞了名字，必要时调高 `OfferTracker.WEAK` |
+| 没三选一却展开显示海克斯 | 第七~十一轮已逐层收紧（单帧口径 → 多帧投票 → 字高门槛 + 横向离散 + 聊天行过滤）；仍出现就看控制台 `[识图]`/`[忽略]` 与 OCR 原文，确认撞名字的是什么文字 |
+| 三选一明明在、却不弹 | 看控制台 `[忽略]` 行：若卡名被当成「小字」挡掉，说明该分辨率/UI 缩放下卡牌字高低于门槛，把 `offerMinTextH` 从 `0.011` 降到 `0.008`；被当成「同列竖排」则说明 `region` 框太窄，只框到一张卡 |
 | 出装没随海克斯变 | 确认海克斯在已选列表里（聊天广播自动记录，或点「选这个」手动添加） |
 | 已选海克斯没自动记录 | 看「自动记录已选海克斯」开关、聊天是否可见且广播还在；控制台 OCR 原文里看 `[聊天]` 段；微调 `chatRegion` 后点「聊天识别测试」；手动添加兜底 |
 | 「第 N 次」不对 | 控制台「海克斯阶段」改成手动 1~4；漏选/多选海克斯会带偏自动推断 |
@@ -411,6 +432,7 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 - ✅ 敌方阵容（AD/AP/坦度）参与出装评分 → `enemy_profile()` + `_enemy_bonus()`，并给克制备选
 - ✅ 多海克斯组合加成接入评级 → `augmentCombinations` 成对样本，协同分单独可解释
 - ✅ **OCR 多帧投票**：`OfferTracker` 跨帧合并（强命中并集 + 次强 2 帧复现 + 换轮切断），减少漏弹与抖动（第十轮）
+- ✅ **聊天框里别人的海克斯不再误判**：`ocr.ps1 -Json` 出行级字高/坐标，`vision.split_offer_lines` 按字高门槛 + 聊天行特征过滤，命中行再要求横向离散（第十一轮）
 
 还可以继续：
 - **敌方出装时序**：现在只看「已买什么」，可再加「谁最肥（等级/装备数）」，给集火与出装优先级

@@ -971,7 +971,12 @@ function render(){
   }).join('') : '');
   lastChipIds = new Set(sel.map(a=>String(a.id)));
   for(const id of Array.from(chipInAt.keys())) if(!lastChipIds.has(id)) chipInAt.delete(id);
-  setText('ocrLog', (st.ocrText||'') + (st.ocrError?'\n[状态] '+st.ocrError:'') + (st.chatText?'\n[聊天] '+st.chatText:'') + (st.chatError?'\n[聊天状态] '+st.chatError:'') || '暂无');
+  const m = st.ocrMeta;
+  const mLines = m
+    ? '\n[识图] 行 ' + (m.lines||0) + ' · 判卡 ' + (m.kept||0) + ' · 最大字高 ' + (m.maxH||0) + 'px · 门槛 ' + (m.minH||st.offerMinTextH||0) + 'px'
+      + (m.dropped && m.dropped.length ? '\n[忽略] ' + m.dropped.map(g=>g.name+'('+(g.why==='chat'?'聊天':'小字'+g.h+'px')+')').join(' / ') : '')
+    : '';
+  setText('ocrLog', ((st.ocrText||'') + (st.ocrError?'\n[状态] '+st.ocrError:'') + (st.chatText?'\n[聊天] '+st.chatText:'') + (st.chatError?'\n[聊天状态] '+st.chatError:'') + mLines) || '暂无');
   setText('btnOcrToggle', st.ocrEnabled?'已开启':'已关闭');
   $('btnOcrToggle').classList.toggle('on',!!st.ocrEnabled);
   const autoOn = st.autoOverlay !== false;   // 演示数据缺字段时按默认开启处理

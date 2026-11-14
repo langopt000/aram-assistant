@@ -1,4 +1,8 @@
-param([string]$Path)
+﻿param([string]$Path, [switch]$Json)
+
+# -Json：输出 {"scale":2,"lines":[{"text","x","y","w","h"}...]}（坐标为放大后图像像素，
+# 乘 scale 即为原图像素），供上层按「字号」区分卡牌大字与聊天/计分板小字。
+# 不加 -Json 时保持旧行为：每行一条纯文本。
 
 # Windows built-in OCR (Windows.Media.Ocr). No third-party binaries required.
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -32,6 +36,7 @@ try {
     }
 
     # 卡牌字号偏小，放大 2 倍再识别可明显提升中文命中率；失败则退回原图。
+    $scale = 1
     $upscaled = $null
     try {
         Add-Type -AssemblyName System.Drawing
@@ -46,9 +51,11 @@ try {
         $dstImg.Save($upscaled, [System.Drawing.Imaging.ImageFormat]::Png)
         $dstImg.Dispose()
         $Path = $upscaled
+        $scale = 2
     } catch {
         if ($upscaled) { Remove-Item $upscaled -ErrorAction SilentlyContinue }
         $upscaled = $null
+        $scale = 1
     }
 
     $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($Path)) ([Windows.Storage.StorageFile])
@@ -73,7 +80,34 @@ try {
     }
 
     $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-    foreach ($line in $result.Lines) { Write-Output $line.Text }
+
+    if ($Json) {
+        $items = New-Object System.Collections.ArrayList
+        foreach ($line in $result.Lines) {
+            $words = $line.Words
+            if ($null -eq $words -or $words.Count -eq 0) { continue }
+            $minX = [double]::MaxValue; $minY = [double]::MaxValue
+            $maxX = 0.0; $maxY = 0.0
+            foreach ($w in $words) {
+                $r = $w.BoundingRect
+                if ($r.X -lt $minX) { $minX = $r.X }
+                if ($r.Y -lt $minY) { $minY = $r.Y }
+                if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
+                if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+            }
+            [void]$items.Add([pscustomobject]@{
+                text = $line.Text
+                x = [math]::Round($minX, 1)
+                y = [math]::Round($minY, 1)
+                w = [math]::Round($maxX - $minX, 1)
+                h = [math]::Round($maxY - $minY, 1)
+            })
+        }
+        $payload = [pscustomobject]@{ scale = $scale; count = $items.Count; lines = @($items) }
+        ConvertTo-Json -InputObject $payload -Depth 5 -Compress
+    } else {
+        foreach ($line in $result.Lines) { Write-Output $line.Text }
+    }
 
     $stream.Dispose()
     if ($upscaled) { Remove-Item $upscaled -ErrorAction SilentlyContinue }

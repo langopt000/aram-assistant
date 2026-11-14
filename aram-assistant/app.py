@@ -28,7 +28,14 @@ if sys.stderr is None:
 from datafeed import AramData  # noqa: E402
 from engine import Engine  # noqa: E402
 from league import LeagueClient  # noqa: E402
-from vision import detect as ocr_detect, detect_shop, detect_chat, parse_chat_picks, normalize  # noqa: E402
+from vision import (  # noqa: E402
+    detect as ocr_detect,
+    detect_shop,
+    detect_chat,
+    parse_chat_picks,
+    normalize,
+    screen_size,
+)
 from window import OverlayWindow, COLLAPSED_W, COLLAPSED_H, is_game_foreground  # noqa: E402
 
 PORT = 8765
@@ -181,6 +188,7 @@ DEFAULT_CONFIG = {
     "shopInterval": 2.0,        # 商店状态识别间隔（秒）
     "shopGrace": 4.5,           # 商店关闭后保持展开的宽限，避免识别抖动
     "offerGrace": 10.0,         # 海克斯卡面消失后保持展开的宽限
+    "offerMinTextH": 0.011,     # 判卡最小字高（屏幕高度的比例）：挡住聊天/计分板小字误读
     "autoRecord": True,         # 聊天广播「已选择了X」自动记入已选海克斯
     "chatRegion": [0.0, 0.55, 0.32, 0.22],  # 左下聊天区（屏幕比例）
     "chatInterval": 3.0,        # 聊天识别间隔（秒）
@@ -234,6 +242,8 @@ class Assistant:
         self.candidates = []         # OCR 识别到的三选一
         self.ocr_text = ""
         self.ocr_error = ""
+        self.ocr_meta = {}           # 最近一帧的识别统计（行数/最大字高/被小字挡掉的名字）
+        self._ocr_ghost_key = ""     # 上次记录的「小字命中」指纹，避免每帧重复刷日志
         self.ocr_busy = False
         self.last_ocr = 0
         self.last_card_seen = 0
@@ -502,17 +512,49 @@ class Assistant:
             self.log("%s：%s" % (label, " / ".join(x["name"] for x in offer)))
         return offer
 
+    def _min_offer_text_h(self):
+        """判卡字高门槛（原图像素）= 屏幕高度 × offerMinTextH。"""
+        try:
+            ratio = float(self.cfg.get("offerMinTextH", DEFAULT_CONFIG["offerMinTextH"]))
+        except Exception:
+            ratio = DEFAULT_CONFIG["offerMinTextH"]
+        return max(6.0, ratio * screen_size()[1])
+
+    def _apply_ocr_meta(self, meta):
+        """记录识别统计，并把被字高/聊天挡掉的海克斯名写进日志（现场校准用）。"""
+        with self.lock:
+            self.ocr_meta = meta or {}
+            ghosts = (meta or {}).get("dropped") or []
+        if not ghosts:
+            return
+        key = "|".join("%s@%s" % (g.get("name"), g.get("h")) for g in ghosts)
+        with self.lock:
+            if key == self._ocr_ghost_key:
+                return
+            self._ocr_ghost_key = key
+        names = []
+        for g in ghosts:
+            why = g.get("why")
+            tag = {"chat": "聊天行", "stack": "同列竖排"}.get(why) or "小字 %spx" % g.get("h")
+            names.append("%s（%s）" % (g.get("name"), tag))
+        self.log(
+            "忽略非卡面命中：%s，门槛 %.0fpx"
+            % (" / ".join(names[:3]), float((meta or {}).get("minH") or 0))
+        )
+
     def _run_augment_ocr(self):
         if not is_game_foreground():
             return
         self.last_ocr = time.time()
-        cands, text, err = ocr_detect(
+        cands, text, err, meta = ocr_detect(
             self.cfg.get("region", DEFAULT_CONFIG["region"]),
             self.engine.augments,
+            min_text_h=self._min_offer_text_h(),
         )
         with self.lock:
             self.ocr_text = text[:500] if text else ""
             self.ocr_error = err
+        self._apply_ocr_meta(meta)
         self._apply_offer_frame(cands, err, "识别到海克斯")
 
     def _run_shop_ocr(self):
@@ -560,7 +602,13 @@ class Assistant:
         card = self.engine.champion_card(self.champion_id())
         if card:
             who += [card.get("name", ""), card.get("title", "")]
-        picks = parse_chat_picks(text, self.engine.augments, who)
+        # 同局其它玩家的名字：ARAM 可能同英雄对阵，聊天里出现别人的名字就不是我选的
+        others = [
+            p.get("summonerName", "")
+            for p in ((self.live or {}).get("allies") or []) + ((self.live or {}).get("enemies") or [])
+            if p.get("summonerName") and not p.get("self")
+        ]
+        picks = parse_chat_picks(text, self.engine.augments, who, others)
         added = []
         with self.lock:
             for p in picks:
@@ -641,14 +689,25 @@ class Assistant:
         self.ocr_busy = True
         try:
             self.last_ocr = time.time()
-            cands, text, err = ocr_detect(
-                self.cfg.get("region", DEFAULT_CONFIG["region"]), self.engine.augments, keep_png=True
+            cands, text, err, meta = ocr_detect(
+                self.cfg.get("region", DEFAULT_CONFIG["region"]),
+                self.engine.augments,
+                keep_png=True,
+                min_text_h=self._min_offer_text_h(),
             )
             with self.lock:
                 self.ocr_text = text[:500] if text else ""
                 self.ocr_error = err
+            self._apply_ocr_meta(meta)
             offer = self._apply_offer_frame(cands, err, "手动识别", manual=True)
-            return {"ok": True, "candidates": cands, "accepted": offer, "text": text, "error": err}
+            return {
+                "ok": True,
+                "candidates": cands,
+                "accepted": offer,
+                "text": text,
+                "error": err,
+                "meta": meta,
+            }
         except Exception as exc:
             return {"ok": False, "error": str(exc)[:160]}
         finally:
@@ -718,6 +777,8 @@ class Assistant:
             "archetypeOverride": self.archetype_override,
             "ocrText": ocr_text,
             "ocrError": ocr_error,
+            "ocrMeta": self.ocr_meta,
+            "offerMinTextH": round(self._min_offer_text_h(), 1),
             "ocrEnabled": bool(self.cfg.get("ocrEnabled", True)),
             "region": self.cfg.get("region", DEFAULT_CONFIG["region"]),
             "opacity": self.cfg.get("opacity", 0.96),
