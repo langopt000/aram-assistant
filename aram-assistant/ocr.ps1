@@ -63,9 +63,9 @@ try {
 
     function Invoke-Ocr([string]$imgPath, [string]$tmpName) {
         # 卡牌字要放大到约 80px 高 Windows OCR 才读得稳（实测 2150x864 的取景框：放大 2 倍时
-        # 三张卡只读出 0~1 张，放大 3 倍 11 帧全部读出），但放大后的图任一边超过约 4000px 时引擎
-        # 会把它再缩小一半（等于白放大），别的 Windows 版本更是直接超过 OcrEngine.MaxImageDimension 报错。
-        # 所以放大后按上限切块分别识别，再把坐标换算回放大图的坐标，输出协议不变。
+        # 三张卡只读出 0~1 张，放大 3 倍 11 帧全部读出）。而且整图不能太大：实测放大后 4300 宽时
+        # 读出来的效果和没放大一样，推测引擎对超大图会内部缩小（未直接验证）。所以放大后按
+        # min(4000, MaxImageDimension)/scale 切块分别识别，再把坐标换算回放大图的坐标，输出协议不变。
         $scale = [math]::Max(1, $Scale)
         $maxDim = 2600
         try { $maxDim = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension } catch { }
