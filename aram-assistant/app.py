@@ -5,8 +5,11 @@
 控制台：http://127.0.0.1:8765/
 """
 
+import copy
+import hashlib
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -25,6 +28,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+import datafeed
 from datafeed import AramData  # noqa: E402
 from engine import Engine  # noqa: E402
 from league import LeagueClient  # noqa: E402
@@ -32,9 +36,11 @@ from vision import (  # noqa: E402
     detect as ocr_detect,
     detect_shop,
     detect_chat,
+    evaluate_offer_lines,
     parse_chat_picks,
     normalize,
     screen_size,
+    OFFER_MIN_SPREAD,
 )
 from window import OverlayWindow, COLLAPSED_W, COLLAPSED_H, is_game_foreground  # noqa: E402
 
@@ -43,6 +49,38 @@ CONFIG_FILE = ROOT / "data" / "config.json"
 UI_DIR = ROOT / "ui"
 UI_FILE = UI_DIR / "index.html"
 SERVER = None
+
+OFFER_MAX_CARDS = 4
+OFFER_SLOT_MERGE = 0.04
+
+
+def _dedupe_offer_slots(cands):
+    """同一张卡只留一个候选：别名/模糊名可能对应多个 id，但横向位置相同。"""
+    chosen = []
+    for c in sorted(cands or [], key=lambda a: -(a.get("ocrScore") or 0)):
+        cx = c.get("cx")
+        if cx is not None and any(
+            old.get("cx") is not None and abs(float(cx) - float(old["cx"])) <= OFFER_SLOT_MERGE + 1e-9
+            for old in chosen
+        ):
+            continue
+        chosen.append(c)
+    return chosen
+
+
+def _four_card_layout_ok(cands):
+    """四选一额外要求同一行、足够分散，避免把横向计分板/列表当成四张卡。"""
+    if len(cands) != OFFER_MAX_CARDS:
+        return False
+    cxs = [c.get("cx") for c in cands]
+    if any(x is None for x in cxs) or max(cxs) - min(cxs) < 0.45:
+        return False
+    ys = [c.get("lineY") for c in cands]
+    if all(y is not None for y in ys):
+        heights = [c.get("lineH") or 0 for c in cands]
+        if max(ys) - min(ys) > max(8.0, max(heights) * 0.75):
+            return False
+    return True
 
 
 def ui_ver():
@@ -53,27 +91,358 @@ def ui_ver():
         return "0"
 
 
+def _pending_weak_slot(cands, accepted):
+    """最新帧还有可能凑成第四张的次强卡位时，先等跨帧投票。"""
+    for c in cands or []:
+        score = c.get("ocrScore") or 0
+        if not 0.8 <= score < 0.9:
+            continue
+        cx = c.get("cx")
+        if cx is None or all(
+            a.get("cx") is None
+            or abs(float(cx) - float(a["cx"])) > OFFER_SLOT_MERGE + 1e-9
+            for a in accepted
+        ):
+            return True
+    return False
+
+
 def offer_from(cands):
-    """同一帧命中 2~3 个不同海克斯、且每个都是短行近精确匹配（>=0.9）才算三选一。
-    真实卡面是 3 张大字卡；计分板/聊天里的名字要么只有一个、要么一大片，
-    模糊高分也不采纳，避免把已选海克斯展示误判成新的三选一。"""
-    strong = [c for c in cands if (c.get("ocrScore") or 0) >= 0.9]
-    return strong[:3] if 2 <= len(strong) <= 3 else []
+    """同一帧命中 2~4 个不同卡位、且每个都是短行近精确匹配（>=0.9）才算卡面。
+    真实卡面可能是三张或四张；计分板/聊天里的名字要么只有一个、要么是一大片，
+    模糊高分也不采纳，避免把已选海克斯展示误判成新的选择。"""
+    strong = _dedupe_offer_slots([c for c in cands if (c.get("ocrScore") or 0) >= 0.9])
+    if not 2 <= len(strong) <= OFFER_MAX_CARDS:
+        return []
+    if len(strong) == OFFER_MAX_CARDS and not _four_card_layout_ok(strong):
+        return []
+    if len(strong) < OFFER_MAX_CARDS and _pending_weak_slot(cands, strong):
+        return []
+    return strong
+
+
+def _candidate_trace(c):
+    return {k: c.get(k) for k in ("id", "name", "ocrScore", "cx", "lineH", "lineY") if c.get(k) is not None}
+
+
+class BadCaseRecorder:
+    """只在本地保留最近识别帧；截图是已涂黑聊天区的 OCR 实际输入。"""
+
+    MAX_FRAMES = 8
+    MAX_AGE_SECONDS = 20.0
+    MAX_BUFFER_BYTES = 24 * 1024 * 1024
+    MAX_CASES = 5
+    MAX_STORAGE_BYTES = 64 * 1024 * 1024
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.lock = threading.RLock()
+        self.enabled = False
+        self.frames = []
+        self.buffer_bytes = 0
+        self.last_saved = ""
+        self._next_token = 0
+        self._stored_cases, self._stored_bytes = self._prune_storage()
+
+    def _display_path(self, path):
+        try:
+            return str(path.relative_to(self.root.parent.parent))
+        except Exception:
+            return str(path)
+
+    def _cases(self):
+        if not self.root.exists():
+            return []
+        cases = []
+        for manifest in self.root.glob("*/manifest.json"):
+            case = manifest.parent
+            if case.name.startswith("."):
+                continue
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                created = float(data.get("createdAt") or manifest.stat().st_mtime)
+                size = sum(p.stat().st_size for p in case.rglob("*") if p.is_file())
+                cases.append({"path": case, "createdAt": created, "bytes": size})
+            except Exception:
+                continue
+        cases.sort(key=lambda c: c["createdAt"])
+        return cases
+
+    def _prune_storage(self):
+        cases = self._cases()
+        total = sum(c["bytes"] for c in cases)
+        while cases and (len(cases) > self.MAX_CASES or total > self.MAX_STORAGE_BYTES):
+            oldest = cases.pop(0)
+            shutil.rmtree(oldest["path"], ignore_errors=True)
+            total -= oldest["bytes"]
+        return cases, max(0, total)
+
+    def set_enabled(self, enabled):
+        with self.lock:
+            self.enabled = bool(enabled)
+            if not self.enabled:
+                self.frames = []
+                self.buffer_bytes = 0
+
+    def _trim_locked(self, now):
+        self.frames = [f for f in self.frames if now - f["capturedAt"] <= self.MAX_AGE_SECONDS]
+        self.frames = self.frames[-self.MAX_FRAMES:]
+        self.buffer_bytes = sum(len(f["_image"]) for f in self.frames)
+        while self.frames and self.buffer_bytes > self.MAX_BUFFER_BYTES:
+            self.buffer_bytes -= len(self.frames.pop(0)["_image"])
+
+    def capture(self, payload, context):
+        with self.lock:
+            if not self.enabled:
+                return None
+            now = float(payload.get("capturedAt") or time.time())
+            image = bytes(payload.get("image") or b"")
+            self._next_token += 1
+            frame = {
+                "token": self._next_token,
+                "finished": False,
+                "capturedAt": now,
+                "capturedAtText": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                "source": str(payload.get("source") or ""),
+                "capture": {k: v for k, v in payload.items() if k not in ("image", "source")},
+                "context": copy.deepcopy(context),
+                "imageBytes": len(image),
+                "imageSha256": hashlib.sha256(image).hexdigest() if image else "",
+                "_image": image,
+            }
+            self._trim_locked(now)
+            self.frames.append(frame)
+            self._trim_locked(now)
+            return frame
+
+    def finish(self, frame, cands, offer, cleared, err, tracker_before, tracker_after, visible, meta):
+        if frame is None:
+            return
+        with self.lock:
+            if not self.enabled or not any(f["token"] == frame["token"] for f in self.frames):
+                return
+            frame.update({
+                "finished": True,
+                "outcome": "ocr_error" if err else (tracker_after or {}).get("lastReason", ""),
+                "candidates": [_candidate_trace(c) for c in (cands or [])],
+                "accepted": [_candidate_trace(c) for c in (offer or [])],
+                "visibleCandidates": [_candidate_trace(c) for c in (visible or [])],
+                "cleared": bool(cleared),
+                "error": str(err or ""),
+                "ocrMeta": copy.deepcopy(meta or {}),
+                "trackerBefore": copy.deepcopy(tracker_before or {}),
+                "trackerAfter": copy.deepcopy(tracker_after or {}),
+            })
+
+    def latest(self):
+        with self.lock:
+            return copy.deepcopy(self.frames[-1]) if self.frames else None
+
+    def status(self):
+        with self.lock:
+            return {
+                "enabled": self.enabled,
+                "bufferedFrames": len(self.frames),
+                "bufferedBytes": self.buffer_bytes,
+                "maxFrames": self.MAX_FRAMES,
+                "maxAgeSeconds": self.MAX_AGE_SECONDS,
+                "maxBufferBytes": self.MAX_BUFFER_BYTES,
+                "savedCases": len(self._stored_cases),
+                "storageBytes": self._stored_bytes,
+                "maxCases": self.MAX_CASES,
+                "maxStorageBytes": self.MAX_STORAGE_BYTES,
+                "lastSaved": self.last_saved,
+                "path": self._display_path(self.root),
+            }
+
+    def save(self, context, note="", analysis=None):
+        with self.lock:
+            if not self.enabled:
+                return {"ok": False, "error": "请先开启识别采集"}
+            if not self.frames:
+                return {"ok": False, "error": "还没有采集到识别帧，请保持游戏在前台稍等"}
+            frames = copy.deepcopy(self.frames)
+            now = time.time()
+            name = "%s_%06d" % (time.strftime("%Y%m%d_%H%M%S", time.localtime(now)), int((now % 1) * 1000000))
+            tmp = self.root / (".tmp-" + name)
+            final = self.root / name
+            try:
+                tmp.mkdir(parents=True, exist_ok=False)
+                manifest = {
+                    "schemaVersion": 1,
+                    "createdAt": now,
+                    "createdAtText": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                    "note": str(note or "")[:500],
+                    "context": copy.deepcopy(context),
+                    "analysisFile": "analysis.json" if analysis else "",
+                    "limits": {
+                        "maxFrames": self.MAX_FRAMES,
+                        "maxAgeSeconds": self.MAX_AGE_SECONDS,
+                        "maxCases": self.MAX_CASES,
+                        "maxStorageBytes": self.MAX_STORAGE_BYTES,
+                    },
+                    "frames": [],
+                }
+                for index, frame in enumerate(frames, 1):
+                    image = frame.pop("_image", b"")
+                    image_file = "frame-%02d.png" % index
+                    if image:
+                        (tmp / image_file).write_bytes(image)
+                    else:
+                        image_file = ""
+                    frame["imageFile"] = image_file
+                    manifest["frames"].append(frame)
+                (tmp / "manifest.json").write_text(
+                    json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                if analysis:
+                    (tmp / "analysis.json").write_text(
+                        json.dumps(analysis, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                tmp.replace(final)
+            except Exception as exc:
+                shutil.rmtree(tmp, ignore_errors=True)
+                return {"ok": False, "error": "保存失败：%s" % str(exc)[:160]}
+            self.frames = []
+            self.buffer_bytes = 0
+            self.last_saved = self._display_path(final)
+            self._stored_cases, self._stored_bytes = self._prune_storage()
+            return {
+                "ok": True,
+                "path": self.last_saved,
+                "frames": len(frames),
+                "savedCases": len(self._stored_cases),
+                "storageBytes": self._stored_bytes,
+            }
+
+
+class BadCaseAnalyzer:
+    """从已采集证据生成本地诊断，并寻找可回放验证的安全修复。"""
+
+    @staticmethod
+    def signature(frame):
+        ocr = (frame.get("capture") or {}).get("ocr") or {}
+        lines = "|".join(normalize(ln.get("text")) for ln in (ocr.get("lines") or []))
+        dropped = "|".join(
+            "%s:%s" % (g.get("why"), g.get("name"))
+            for g in ((frame.get("ocrMeta") or {}).get("dropped") or [])
+        )
+        raw = "%s|%s|%s|%s" % (
+            frame.get("outcome") or "",
+            frame.get("error") or "",
+            ",".join(str(c.get("id")) for c in (frame.get("candidates") or [])),
+            lines + "#" + dropped,
+        )
+        return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:20]
+
+    def analyze(self, frame, augment_index):
+        capture = frame.get("capture") or {}
+        ocr = capture.get("ocr") or {}
+        lines = ocr.get("lines") or []
+        meta = frame.get("ocrMeta") or {}
+        reason = str(frame.get("outcome") or "")
+        candidates = frame.get("candidates") or []
+        report = {
+            "schemaVersion": 1,
+            "analyzedAt": time.time(),
+            "code": "unknown",
+            "summary": "已留存证据，等待进一步排查",
+            "evidence": {},
+            "fix": None,
+        }
+        report["evidence"] = {
+            "outcome": reason,
+            "lineCount": len(lines),
+            "candidates": [_candidate_trace(c) for c in candidates],
+            "dropped": copy.deepcopy(meta.get("dropped") or []),
+            "ocrError": str(frame.get("error") or ""),
+        }
+
+        if frame.get("error"):
+            report["code"] = "ocr_error"
+            report["summary"] = "OCR 执行失败，下一帧会自动重试"
+            return report
+        if reason == "too_many_strong":
+            report["code"] = "too_many_strong"
+            report["summary"] = "一帧出现 5 个以上不同卡位的强命中，已按计分板或列表拒绝"
+            return report
+        if reason == "narrow_spread" or meta.get("stack"):
+            report["code"] = "narrow_spread"
+            report["summary"] = "海克斯名字集中在同一列，已按聊天或计分板拒绝"
+            return report
+        if reason == "mixed_round_rejected":
+            report["code"] = "mixed_round_rejected"
+            report["summary"] = "新旧轮次候选混在一起，已拒绝本次采纳"
+            return report
+        if reason == "four_card_layout_rejected":
+            report["code"] = "four_card_layout_rejected"
+            report["summary"] = "四个候选没有横向排成同一行，已按非卡面拒绝"
+            return report
+        if not lines:
+            report["code"] = "no_ocr_text"
+            report["summary"] = "OCR 没读到文字，可能卡面尚未加载或识别区域不对"
+            return report
+
+        current_min = float(capture.get("minTextH") or meta.get("minH") or 0)
+        screen_h = float((capture.get("screenSize") or [0, 1080])[1] or 1080)
+        region_w = float((capture.get("crop") or [0, 0, 0, 0])[2] or 0)
+        if not region_w:
+            region = capture.get("region") or [0, 0, 1, 1]
+            region_w = float(region[2]) * float((capture.get("screenSize") or [1920, 1080])[0])
+        current_ratio = float((frame.get("context") or {}).get("config", {}).get("offerMinTextH") or 0.011)
+
+        if not candidates:
+            report["code"] = "small_text_filtered" if any(
+                g.get("why") == "small" for g in (meta.get("dropped") or [])
+            ) else "no_known_augment"
+            report["summary"] = "OCR 有文字，但当前门槛下没有组成本轮卡面"
+        else:
+            report["code"] = "insufficient_offer"
+            report["summary"] = "读到了部分卡名，但票数或置信度还不足以组成本轮卡面"
+
+        if current_min > 0 and current_ratio > 0.006:
+            for factor in (0.85, 0.70, 0.55, 0.40):
+                threshold = max(6.0, current_min * factor)
+                replay_cands, _text, replay_meta = evaluate_offer_lines(
+                    lines, augment_index, region_w, threshold
+                )
+                strong = _dedupe_offer_slots([c for c in replay_cands if (c.get("ocrScore") or 0) >= 0.9])
+                if not 2 <= len(strong) <= OFFER_MAX_CARDS:
+                    continue
+                new_ratio = max(0.006, min(0.02, threshold / screen_h))
+                if new_ratio >= current_ratio - 0.0005:
+                    continue
+                report["code"] = "text_height_too_high"
+                report["summary"] = "回放确认字高门槛过高，已找到可组成本轮卡面的较低门槛"
+                report["evidence"]["replay"] = {
+                    "minTextH": round(threshold, 1),
+                    "kept": replay_meta.get("kept"),
+                    "candidates": [_candidate_trace(c) for c in strong],
+                }
+                report["fix"] = {
+                    "type": "lower_offer_min_text_h",
+                    "from": round(current_ratio, 6),
+                    "to": round(new_ratio, 6),
+                    "fromPx": round(current_min, 1),
+                    "toPx": round(threshold, 1),
+                }
+                break
+        return report
 
 
 class OfferTracker:
-    """海克斯三选一多帧投票（第十轮）。
+    """海克斯多帧投票。
 
-    OCR 单帧经常只读清 1~2 张卡（错一字得分就掉到 0.9 以下），第七轮的单帧口径
-    会漏弹；这里把最近几帧的命中跨帧合并提高召回，同时保住防误弹口径：
+    OCR 单帧经常只读清 1~2 张卡（错一字得分就掉到 0.9 以下），单帧口径会漏弹；
+    这里把最近几帧的命中跨帧合并提高召回，同时保住防误弹口径：
 
-    - 单帧快路径：一轮的首帧 2~3 个强命中（>=0.9）→ 立即采纳（同 offer_from）
-    - 跨帧合并：强命中（>=0.9）任一帧出现即算；次强命中（0.8~0.9）需 >=2 帧
-      复现才算；入选 id 还须在最近 2 帧内出现过（防旧轮残留回魂）
-    - 合并出 2~3 个才采纳；一帧 4+ 强命中或合并 >3 个 → 按计分板/列表拒绝
-    - 换轮切断：新帧命中与历史帧命中完全不相交 → 历史作废（换卡/重随/新一轮），
-      返回 cleared 让调用方立即丢弃陈旧卡面
-    - 连续 2 个干净空帧 → 只清投票（卡面展示宽限仍由调用方按 25s/offerGrace 控制）
+    - 单帧快路径：一轮的首帧 2~4 个不同卡位强命中（>=0.9）→ 立即采纳
+    - 跨帧合并：强命中任一帧出现即算；次强命中需 >=2 帧复现；入选 id 还须在最近 2 帧内出现过
+    - 同一卡位的别名/模糊名只保留一个；合并出 2~4 个才采纳
+    - 一帧 5+ 个不同卡位强命中或合并 >4 个 → 按计分板/列表拒绝
+    - 四选一额外要求四个名字同一行且横向足够分散
+    - 换轮切断：新帧命中与历史帧完全不相交 → 历史作废，返回 cleared
+    - 连续 2 个干净空帧 → 只清投票，卡面展示宽限仍由调用方控制
     """
 
     STRONG = 0.9
@@ -87,15 +456,39 @@ class OfferTracker:
     def __init__(self):
         self.frames = []  # [(ts, {id: (score, cand)})] 时间升序
         self._empty_streak = 0
+        self.last_reason = ""
 
     def reset(self):
         self.frames = []
         self._empty_streak = 0
+        self.last_reason = "reset"
+
+    def snapshot(self):
+        return {
+            "strong": self.STRONG,
+            "weak": self.WEAK,
+            "promoteFrames": self.PROMOTE_FRAMES,
+            "recentFrames": self.RECENT_FRAMES,
+            "windowSeconds": self.WINDOW,
+            "maxFrames": self.MAX_FRAMES,
+            "emptyStreak": self._empty_streak,
+            "lastReason": self.last_reason,
+            "frames": [
+                {
+                    "ts": ts,
+                    "hits": [
+                        _candidate_trace(c) | {"ocrScore": score}
+                        for aid, (score, c) in hits.items()
+                    ],
+                }
+                for ts, hits in self.frames
+            ],
+        }
 
     def feed(self, cands, ts=None):
         """喂一帧识别结果，返回 (offer, cleared)。
 
-        offer：本轮可采纳的 2~3 张（带最优 ocrScore），空 = 尚不足或被拒；
+        offer：本轮可采纳的 2~4 张（带最优 ocrScore），空 = 尚不足或被拒；
         cleared：换轮已发生 → 调用方应立即丢弃陈旧候选（空帧清票不触发）。
         """
         ts = time.time() if ts is None else float(ts)
@@ -103,17 +496,19 @@ class OfferTracker:
         self.frames = [(t, h) for (t, h) in self.frames if ts - t <= self.WINDOW]
 
         hits = {}
-        for c in cands or []:
+        for c in _dedupe_offer_slots(cands or []):
             s = float(c.get("ocrScore") or 0)
             if s >= self.WEAK and c.get("id"):
                 hits[c["id"]] = (s, c)
         strong_ids = {i for i, (s, _) in hits.items() if s >= self.STRONG}
 
-        # 一帧 4+ 个近精确名：计分板/列表，整帧作废也不动历史（Tab 瞥一眼不丢卡面）
-        if len(strong_ids) > 3:
+        # 一帧 5+ 个不同卡位近精确名：计分板/列表，整帧作废也不动历史
+        if len(strong_ids) > OFFER_MAX_CARDS:
+            self.last_reason = "too_many_strong"
             return [], False
 
         if not hits:
+            self.last_reason = "no_hits"
             self._empty_streak += 1
             if self._empty_streak >= self.EMPTY_RESET:
                 self.frames = []
@@ -130,11 +525,12 @@ class OfferTracker:
                 self.frames = []
                 cleared = True
 
-        # 一轮首帧快路径：2~3 强命中立即采纳（第七轮口径）
+        # 一轮首帧快路径：2~4 个不同卡位强命中立即采纳
         if not self.frames:
             offer = offer_from(cands)
             if offer:
                 self.frames.append((ts, hits))
+                self.last_reason = "accepted_fast"
                 return offer, cleared
 
         self.frames.append((ts, hits))
@@ -162,28 +558,50 @@ class OfferTracker:
                 item = dict(c)
                 item["ocrScore"] = round(bs, 3)
                 voted.append(item)
-        if len(voted) > 3:
+        voted = _dedupe_offer_slots(voted)
+        if len(voted) > OFFER_MAX_CARDS:
             # 新旧混杂（重随/换卡）只保留最新帧里仍有的；仍不像卡面就整轮拒绝
             newest = set(self.frames[-1][1])
             kept = [v for v in voted if v["id"] in newest]
-            voted = kept if 2 <= len(kept) <= 3 else []
-        if 2 <= len(voted) <= 3:
+            if 2 <= len(kept) <= OFFER_MAX_CARDS:
+                voted = kept
+            else:
+                self.last_reason = "mixed_round_rejected"
+                return [], cleared
+        if len(voted) < OFFER_MAX_CARDS and _pending_weak_slot(
+            [c for _score, c in self.frames[-1][1].values()], voted
+        ):
+            self.last_reason = "waiting_weak_slot"
+            return [], cleared
+        if 2 <= len(voted) <= OFFER_MAX_CARDS:
+            # 跨帧也要横向离散：聊天/计分板竖排名字即使字号调大、被 OCR 拆成
+            # 裸名字分到不同帧，合并后仍在同一列，不是并排的卡
+            cxs = [v.get("cx") for v in voted]
+            if all(x is not None for x in cxs) and max(cxs) - min(cxs) < OFFER_MIN_SPREAD:
+                self.last_reason = "narrow_spread"
+                return [], cleared
+            if len(voted) == OFFER_MAX_CARDS and not _four_card_layout_ok(voted):
+                self.last_reason = "four_card_layout_rejected"
+                return [], cleared
             voted.sort(key=lambda a: -(a.get("ocrScore") or 0))
+            self.last_reason = "accepted_merged"
             return voted, cleared
+        self.last_reason = "insufficient_votes"
         return [], cleared
 
 DEFAULT_CONFIG = {
     "dataset": "high",
     "ocrEnabled": True,
-    "ocrInterval": 2.5,
-    "region": [0.18, 0.14, 0.58, 0.60],  # 只框屏幕中央卡牌，避开右侧浮窗
+    "ocrInterval": 2.0,
+    "badCaseCapture": True,
+    "region": [0.08, 0.14, 0.84, 0.60],  # 覆盖三/四张卡名；浮窗与聊天区在截屏时涂黑
     "opacity": 0.92,
     "clickThrough": False,
     "theme": "dark",
     "autoOpenBrowser": True,
     "autoOverlay": True,        # 进入英雄选择/对局时自动弹出浮窗
     "autoCloseOverlay": False,  # 默认不自动关，避免 LCU 抖动导致"弹一下就没了"
-    "smartShow": True,          # 对局中只在商店打开/海克斯三选一时展开，其余时间收成胶囊
+    "smartShow": True,          # 对局中只在商店打开/海克斯选取时展开，其余时间收成胶囊
     "shopRegion": [0.0, 0.02, 0.72, 0.18],  # 商店顶部标签/搜索栏（屏幕比例），用于判断商店是否打开
     "shopInterval": 2.0,        # 商店状态识别间隔（秒）
     "shopGrace": 4.5,           # 商店关闭后保持展开的宽限，避免识别抖动
@@ -225,6 +643,20 @@ class Assistant:
         self.engine = None
         self.overlay = OverlayWindow()
         self.lock = threading.RLock()
+        self._bad_case = BadCaseRecorder(ROOT / "data" / "bad_cases")
+        self._bad_case.set_enabled(self.cfg.get("badCaseCapture", True))
+        self._bad_case_analyzer = BadCaseAnalyzer()
+        self._bad_case_fix = None
+        self._bad_case_auto = {
+            "autoSaved": 0,
+            "lastAutoSaved": "",
+            "lastSignature": "",
+            "lastSavedAt": 0.0,
+            "lastFixAt": 0.0,
+            "lastAnalysis": {},
+            "lastFix": {},
+        }
+        self._offer_fail_streak = 0
         self.logs = []
         self.error = ""
         self.ready = False
@@ -260,7 +692,7 @@ class Assistant:
         self.last_chat_ocr = 0
         self._smart_token = None     # 当前决策标识（海克斯卡面 / 第几次商店），变了才动窗口
         self._smart_collapse = None  # 智能模式下的临时折叠态；None 表示跟随用户配置
-        self._offer_tracker = OfferTracker()  # 海克斯三选一多帧投票
+        self._offer_tracker = OfferTracker()  # 海克斯选取多帧投票
         self.build_cache = {}
         self.build_cache_key = None
         self.build = {}
@@ -268,12 +700,201 @@ class Assistant:
         self._overlay_busy = False
         self._auto_overlay_disabled = False
         self._none_since = 0.0
+        datafeed.on_net_event = self.log  # 系统代理失效改直连这类事要进日志，否则排查时看不见
 
     # ---------- 工具 ----------
-    def log(self, msg):
+    def _bad_case_context(self):
         with self.lock:
-            self.logs.append({"t": time.strftime("%H:%M:%S"), "msg": str(msg)[:220]})
+            selected = []
+            for aid in self.selected:
+                item = self.engine.aug_by_id.get(aid, {}) if self.engine else {}
+                selected.append({
+                    "id": aid,
+                    "name": item.get("name", aid),
+                    "source": self.selected_source.get(aid, ""),
+                })
+            keys = ("ocrEnabled", "ocrInterval", "region", "offerMinTextH", "chatRegion", "badCaseCapture")
+            return {
+                "dataVersion": self.data.version,
+                "dataDate": self.data.data_date,
+                "dataset": self.data.dataset,
+                "sampleSize": self.data.sample_size,
+                "phase": self.phase,
+                "gameTime": round((self.live or {}).get("gameTime", 0), 1),
+                "championId": self.champion_id(),
+                "championName": self.champion_name(),
+                "stage": self.current_stage(),
+                "selected": selected,
+                "config": {k: copy.deepcopy(self.cfg.get(k, DEFAULT_CONFIG.get(k))) for k in keys},
+            }
+
+    def _begin_bad_case_capture(self, source):
+        holder = {"frame": None}
+        if not self.cfg.get("badCaseCapture", True):
+            return None, holder
+
+        def capture(payload):
+            try:
+                payload = dict(payload)
+                payload["source"] = source
+                holder["frame"] = self._bad_case.capture(payload, self._bad_case_context())
+            except Exception:
+                holder["frame"] = None
+
+        return capture, holder
+
+    def _bad_case_status(self):
+        status = self._bad_case.status()
+        with self.lock:
+            status["auto"] = {
+                "enabled": bool(self.cfg.get("badCaseCapture", True)),
+                "autoSaved": self._bad_case_auto["autoSaved"],
+                "lastAutoSaved": self._bad_case_auto["lastAutoSaved"],
+                "lastAnalysis": copy.deepcopy(self._bad_case_auto["lastAnalysis"]),
+                "lastFix": copy.deepcopy(self._bad_case_auto["lastFix"]),
+                "observing": bool(self._bad_case_fix),
+            }
+        return status
+
+    def _auto_bad_case(self, frame, cands, offer, err, meta, manual=False):
+        if frame is None or not self.cfg.get("badCaseCapture", True):
+            return
+        reason = str((frame.get("trackerAfter") or {}).get("lastReason") or frame.get("outcome") or "")
+        ghosts = (meta or {}).get("dropped") or []
+        if offer:
+            self._offer_fail_streak = 0
+            return
+        triggered = bool(err) or manual or reason in (
+            "too_many_strong", "mixed_round_rejected", "narrow_spread",
+            "four_card_layout_rejected",
+        ) or any(g.get("why") in ("small", "stack") for g in ghosts)
+        if not triggered and reason == "insufficient_votes" and cands:
+            self._offer_fail_streak += 1
+            triggered = self._offer_fail_streak >= 3
+        if not triggered:
+            if not cands:
+                self._offer_fail_streak = 0
+            return
+
+        now = time.time()
+        if now - self._bad_case_auto["lastSavedAt"] < 5:
+            return
+        signature = self._bad_case_analyzer.signature(frame)
+        if signature == self._bad_case_auto["lastSignature"] and now - self._bad_case_auto["lastSavedAt"] < 45:
+            return
+        analysis = self._bad_case_analyzer.analyze(
+            copy.deepcopy(frame), self.engine.augments if self.engine else []
+        )
+        result = self._bad_case.save(
+            self._bad_case_context(),
+            note="自动采集：" + analysis.get("summary", ""),
+            analysis=analysis,
+        )
+        if not result.get("ok"):
+            return
+        self._bad_case_auto.update({
+            "autoSaved": self._bad_case_auto["autoSaved"] + 1,
+            "lastAutoSaved": result["path"],
+            "lastSignature": signature,
+            "lastSavedAt": now,
+            "lastAnalysis": {
+                "code": analysis.get("code", ""),
+                "summary": analysis.get("summary", ""),
+                "path": result["path"],
+            },
+        })
+        self.log("自动采集识别问题：%s" % analysis.get("summary", ""))
+        self._maybe_apply_auto_fix(analysis)
+
+    def _maybe_apply_auto_fix(self, analysis):
+        fix = (analysis or {}).get("fix") or {}
+        if fix.get("type") != "lower_offer_min_text_h" or self._bad_case_fix:
+            return
+        now = time.time()
+        if now - self._bad_case_auto["lastFixAt"] < 60:
+            return
+        try:
+            old_ratio = float(self.cfg.get("offerMinTextH", DEFAULT_CONFIG["offerMinTextH"]))
+            new_ratio = float(fix.get("to"))
+        except Exception:
+            return
+        if not 0.006 <= new_ratio < old_ratio <= 0.02:
+            return
+        self._bad_case_fix = {
+            "type": fix["type"],
+            "oldRatio": old_ratio,
+            "newRatio": new_ratio,
+            "startedAt": now,
+            "validFrames": 0,
+            "successes": 0,
+            "failures": 0,
+        }
+        self.cfg["offerMinTextH"] = new_ratio
+        self._offer_tracker.reset()
+        self.candidates = []
+        self._bad_case_auto["lastFix"] = {
+            "status": "observing",
+            "from": round(old_ratio, 6),
+            "to": round(new_ratio, 6),
+            "startedAt": now,
+        }
+        self.log("自动修复：字高门槛 %.3f → %.3f，正在观察后续识别" % (old_ratio, new_ratio))
+
+    def _observe_auto_fix(self, offer, err, meta):
+        fix = self._bad_case_fix
+        if not fix or err or not (meta or {}).get("lines"):
+            return
+        fix["validFrames"] += 1
+        if offer:
+            fix["successes"] += 1
+        elif self._offer_tracker.last_reason in (
+            "too_many_strong", "mixed_round_rejected", "narrow_spread",
+            "four_card_layout_rejected",
+        ):
+            fix["failures"] += 1
+        now = time.time()
+        if fix["successes"] >= 2:
+            self.cfg["offerMinTextH"] = fix["newRatio"]
+            save_config(self.cfg)
+            self._bad_case_fix = None
+            self._bad_case_auto["lastFixAt"] = now
+            self._bad_case_auto["lastFix"] = {
+                "status": "committed",
+                "from": round(fix["oldRatio"], 6),
+                "to": round(fix["newRatio"], 6),
+                "validFrames": fix["validFrames"],
+            }
+            self.log("自动修复已验证，保留新字高门槛 %.3f" % fix["newRatio"])
+            return
+        if fix["failures"] >= 2 or fix["validFrames"] >= 6 or now - fix["startedAt"] >= 35:
+            self.cfg["offerMinTextH"] = fix["oldRatio"]
+            self._offer_tracker.reset()
+            self.candidates = []
+            self._bad_case_fix = None
+            self._bad_case_auto["lastFixAt"] = now
+            self._bad_case_auto["lastFix"] = {
+                "status": "rolled_back",
+                "from": round(fix["oldRatio"], 6),
+                "to": round(fix["newRatio"], 6),
+                "validFrames": fix["validFrames"],
+            }
+            self.log("自动修复未通过后续验证，已回滚字高门槛 %.3f" % fix["oldRatio"])
+
+    def log(self, msg):
+        line = str(msg)[:220]
+        with self.lock:
+            self.logs.append({"t": time.strftime("%H:%M:%S"), "msg": line})
             self.logs = self.logs[-40:]
+        # 落盘一份：服务重启后历史还在，也供外部监视
+        try:
+            p = ROOT / "data" / "assistant.log"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.exists() and p.stat().st_size > 200_000:
+                p.write_text("", encoding="utf-8")
+            with p.open("a", encoding="utf-8") as f:
+                f.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), line))
+        except Exception:
+            pass
 
     def init_data(self):
         try:
@@ -290,6 +911,9 @@ class Assistant:
         except Exception as exc:
             self.error = "数据同步失败：%s" % str(exc)[:180]
             self.log(self.error)
+            # 已有旧数据时保持就绪：同步失败不该让识别/评级整体瘫痪
+            if self.engine is not None:
+                self.ready = True
 
     def champion_id(self):
         if self.manual_champion:
@@ -464,7 +1088,7 @@ class Assistant:
                 if not is_game_foreground():
                     continue  # 只认游戏画面；切出去看网页/视频时不识别，也避免误读
                 now = time.time()
-                aug_due = aug_on and now - self.last_ocr >= float(self.cfg.get("ocrInterval", 3.5))
+                aug_due = aug_on and now - self.last_ocr >= float(self.cfg.get("ocrInterval", 2.0))
                 shop_due = smart_on and now - self.last_shop_ocr >= float(self.cfg.get("shopInterval", 2.0))
                 chat_due = chat_on and now - self.last_chat_ocr >= float(self.cfg.get("chatInterval", 3.0))
                 if not aug_due and not shop_due and not chat_due:
@@ -485,10 +1109,11 @@ class Assistant:
                     self.ocr_error = str(exc)[:140]
                 self.ocr_busy = False
 
-    def _apply_offer_frame(self, cands, err, label, manual=False):
+    def _apply_offer_frame(self, cands, err, label, manual=False, capture_frame=None, meta=None):
         """多帧投票采纳/清空候选，自动识别与手动识别共用。返回采纳的 offer。"""
         offer, cleared = [], False
         with self.lock:
+            tracker_before = self._offer_tracker.snapshot() if capture_frame is not None else {}
             if not err:
                 offer, cleared = self._offer_tracker.feed(cands)
             if offer:
@@ -508,6 +1133,14 @@ class Assistant:
             elif self.candidates and time.time() - self.last_card_seen > 25:
                 self.candidates = []
                 self._offer_tracker.reset()
+            if capture_frame is not None:
+                self._bad_case.finish(
+                    capture_frame, cands, offer, cleared, err,
+                    tracker_before, self._offer_tracker.snapshot(), self.candidates, meta,
+                )
+            self._observe_auto_fix(offer, err, meta)
+            if capture_frame is not None:
+                self._auto_bad_case(capture_frame, cands, offer, err, meta, manual=manual)
         if offer:
             self.log("%s：%s" % (label, " / ".join(x["name"] for x in offer)))
         return offer
@@ -519,6 +1152,24 @@ class Assistant:
         except Exception:
             ratio = DEFAULT_CONFIG["offerMinTextH"]
         return max(6.0, ratio * screen_size()[1])
+
+    def _offer_exclude(self):
+        """判卡截屏涂黑聊天区和浮窗，避免把界面自己的文字读成卡牌。"""
+        r = self.cfg.get("chatRegion", DEFAULT_CONFIG["chatRegion"])
+        m = 0.01  # 外扩一点，盖住聊天框边缘与内边距
+        areas = [(max(0.0, r[0] - m), max(0.0, r[1] - m), r[2] + 2 * m, r[3] + 2 * m)]
+        if self.overlay.hwnd and self.overlay.is_alive():
+            try:
+                rect = self.overlay.bounds()
+            except Exception:
+                rect = None
+            if rect:
+                sw, sh = screen_size()
+                left, top = max(0, rect[0]), max(0, rect[1])
+                right, bottom = min(sw, rect[2]), min(sh, rect[3])
+                if right > left and bottom > top:
+                    areas.append((left / sw, top / sh, (right - left) / sw, (bottom - top) / sh))
+        return areas
 
     def _apply_ocr_meta(self, meta):
         """记录识别统计，并把被字高/聊天挡掉的海克斯名写进日志（现场校准用）。"""
@@ -546,16 +1197,21 @@ class Assistant:
         if not is_game_foreground():
             return
         self.last_ocr = time.time()
+        capture, captured = self._begin_bad_case_capture("auto")
         cands, text, err, meta = ocr_detect(
             self.cfg.get("region", DEFAULT_CONFIG["region"]),
             self.engine.augments,
             min_text_h=self._min_offer_text_h(),
+            exclude=self._offer_exclude(),
+            capture=capture,
         )
         with self.lock:
             self.ocr_text = text[:500] if text else ""
             self.ocr_error = err
         self._apply_ocr_meta(meta)
-        self._apply_offer_frame(cands, err, "识别到海克斯")
+        self._apply_offer_frame(
+            cands, err, "识别到海克斯", capture_frame=captured["frame"], meta=meta
+        )
 
     def _run_shop_ocr(self):
         if not is_game_foreground():
@@ -634,14 +1290,14 @@ class Assistant:
         return bool(self.cfg.get("overlayCollapsed", True))
 
     def _decision_token(self):
-        """当前是否处于决策时刻：英雄选择 / 海克斯三选一 / 商店打开。返回标识，空串表示无。"""
+        """当前是否处于决策时刻：英雄选择 / 海克斯选取 / 商店打开。返回标识，空串表示无。"""
         if self.phase == "ChampSelect":
             return "bench"
         now = time.time()
         offer = bool(self.candidates) and now - self.last_card_seen <= float(self.cfg.get("offerGrace", 10))
         shop = self.shop_open and now - self.last_shop_seen <= float(self.cfg.get("shopGrace", 4.5))
         if offer:
-            return "offer:" + ",".join(str(a.get("id")) for a in self.candidates[:3])
+            return "offer:" + ",".join(sorted(str(a.get("id")) for a in self.candidates))
         if shop:
             return "shop:%d" % self.shop_epoch
         return ""
@@ -673,33 +1329,46 @@ class Assistant:
         )
         if previous is not None and previous != collapsed:
             if token:
-                label = {"bench": "英雄选择", "offer": "海克斯三选一", "shop": "商店"}[token.split(":")[0]]
+                label = {"bench": "英雄选择", "offer": "海克斯选取", "shop": "商店"}[token.split(":")[0]]
                 self.log("进入决策时刻：展开浮窗（%s）" % label)
             else:
                 self.log("离开商店/选择：浮窗收成小胶囊")
 
     def force_ocr(self):
         if not self.ready:
+            self.log("手动识别失败：数据尚未就绪")
             return {"ok": False, "error": "数据尚未就绪"}
         deadline = time.time() + 3.0
         while self.ocr_busy and time.time() < deadline:
             time.sleep(0.1)  # 自动识别恰好在跑：稍等接手，避免「正在识别中」白点
         if self.ocr_busy:
+            self.log("手动识别失败：自动识别占用中")
             return {"ok": False, "error": "正在识别中，请稍候再试"}
         self.ocr_busy = True
         try:
             self.last_ocr = time.time()
+            capture, captured = self._begin_bad_case_capture("manual")
             cands, text, err, meta = ocr_detect(
                 self.cfg.get("region", DEFAULT_CONFIG["region"]),
                 self.engine.augments,
                 keep_png=True,
                 min_text_h=self._min_offer_text_h(),
+                exclude=self._offer_exclude(),
+                capture=capture,
             )
             with self.lock:
                 self.ocr_text = text[:500] if text else ""
                 self.ocr_error = err
             self._apply_ocr_meta(meta)
-            offer = self._apply_offer_frame(cands, err, "手动识别", manual=True)
+            offer = self._apply_offer_frame(
+                cands, err, "手动识别", manual=True,
+                capture_frame=captured["frame"], meta=meta,
+            )
+            if err:
+                self.log("手动识别失败：%s" % err)
+            elif not offer and not any((c.get("ocrScore") or 0) >= 0.8 for c in cands):
+                n_lines = (meta or {}).get("lines", 0) if isinstance(meta, dict) else 0
+                self.log("手动识别：没匹配到卡名（本次 OCR %d 行文字）" % n_lines)
             return {
                 "ok": True,
                 "candidates": cands,
@@ -709,6 +1378,7 @@ class Assistant:
                 "meta": meta,
             }
         except Exception as exc:
+            self.log("手动识别失败：%s" % str(exc)[:160])
             return {"ok": False, "error": str(exc)[:160]}
         finally:
             self.ocr_busy = False
@@ -778,8 +1448,10 @@ class Assistant:
             "ocrText": ocr_text,
             "ocrError": ocr_error,
             "ocrMeta": self.ocr_meta,
+            "ocrAge": round(time.time() - self.last_ocr, 1) if self.last_ocr else None,
             "offerMinTextH": round(self._min_offer_text_h(), 1),
             "ocrEnabled": bool(self.cfg.get("ocrEnabled", True)),
+            "badCaseCapture": self._bad_case_status(),
             "region": self.cfg.get("region", DEFAULT_CONFIG["region"]),
             "opacity": self.cfg.get("opacity", 0.96),
             "clickThrough": bool(self.cfg.get("clickThrough", False)),
@@ -835,6 +1507,23 @@ class Assistant:
         return result
 
     # ---------- 自检 ----------
+    def _net_check(self):
+        """数据源连接：不主动发请求，只报系统代理配置和近期有没有触发过直连回退。
+        图标全部空白多半是这里出的问题（Clash 没开但系统代理还指向它）。"""
+        try:
+            st = datafeed.net_status()
+        except Exception as exc:
+            return {"key": "network", "label": "外网连接 (data.aramkit.cn)", "ok": False, "detail": str(exc)[:120]}
+        detail = "已直连（系统代理不可达，%d 秒后再探测）" % st["directSecondsLeft"] if st["direct"] else (
+            "经系统代理 %s" % st["systemProxy"] if st["systemProxy"] else "直连（未启用系统代理）")
+        detail += " · 图标已缓存 %d 张" % st["cachedIcons"]
+        return {
+            "key": "network", "label": "外网连接 (data.aramkit.cn)",
+            "ok": self.ready,
+            "detail": detail,
+            "events": st["events"],
+        }
+
     def diagnose(self):
         import socket
         try:
@@ -897,6 +1586,7 @@ class Assistant:
                 "detail": "浮窗已打开" if self.overlay.is_alive() else ("未打开；进入选人/对局会自动弹出，或点下方按钮测试"
                                                           if lcu_phase in self.GAME_PHASES else "未打开；当前在大厅"),
             },
+            self._net_check(),
         ]
         return {
             "ok": True,
@@ -980,6 +1670,30 @@ class Assistant:
         elif action == "setOcr":
             self.cfg["ocrEnabled"] = bool(value)
             save_config(self.cfg)
+        elif action == "setBadCaseCapture":
+            enabled = bool(value)
+            self.cfg["badCaseCapture"] = enabled
+            self._bad_case.set_enabled(enabled)
+            save_config(self.cfg)
+            self.log("识别问题采集：%s" % ("开启" if enabled else "关闭"))
+        elif action == "saveBadCase":
+            frame = self._bad_case.latest()
+            analysis = self._bad_case_analyzer.analyze(
+                frame, self.engine.augments if self.engine else []
+            ) if frame else {}
+            result = self._bad_case.save(
+                self._bad_case_context(), note=str(body.get("note") or "")[:500],
+                analysis=analysis,
+            )
+            if result.get("ok"):
+                self._bad_case_auto["lastAnalysis"] = {
+                    "code": analysis.get("code", ""),
+                    "summary": analysis.get("summary", ""),
+                    "path": result["path"],
+                }
+                self.log("已保存识别问题：%s（%d 帧）" % (result["path"], result["frames"]))
+                self._maybe_apply_auto_fix(analysis)
+            return result
         elif action == "setSmartShow":
             self.cfg["smartShow"] = bool(value)
             self._smart_token = None
@@ -1096,19 +1810,20 @@ class Assistant:
             self.log("收到退出指令，服务正在关闭")
             threading.Thread(target=_shutdown_server, daemon=True).start()
         elif action == "refresh":
-            self.ready = False
+            if not self.engine:
+                self.ready = False
             self.build_cache_key = None
 
             def _resync():
-                self.init_data()
+                # 先识别再同步：识别不依赖新数据，网络慢/失败不该拖住识别
                 try:
-                    # 刷新即重认一遍屏幕，避免「刷新了识别不更新」
                     self.force_ocr()
                 except Exception:
                     pass
+                self.init_data()
 
             threading.Thread(target=_resync, daemon=True).start()
-            self.log("正在重新同步数据...")
+            self.log("正在重新识别并同步数据...")
         else:
             return {"ok": False, "error": "未知操作 %s" % action}
         self.refresh_state()
@@ -1122,7 +1837,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+    def _send(self, code, body, ctype="application/json; charset=utf-8", cache="no-store"):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False).encode("utf-8")
         elif isinstance(body, str):
@@ -1130,13 +1845,28 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         try:
             self.wfile.write(body)
         except Exception:
             pass
+
+    def _icon(self, url):
+        """图标转发：见 datafeed「图标本地缓存」。命中磁盘缓存的请求不碰网络。"""
+        if not datafeed.is_icon_url(url):
+            return self._send(404, {"ok": False, "error": "not an icon url"})
+        cf = datafeed.icon_cache_path(url)
+        if cf.is_file():
+            return self._send(200, cf.read_bytes(), datafeed.ICON_TYPES.get(cf.suffix, "application/octet-stream"),
+                              cache="max-age=604800")
+        try:
+            raw, ctype = datafeed.fetch_icon(url)
+        except Exception as exc:
+            return self._send(502, {"ok": False, "error": "icon unavailable: %s" % str(exc)[:120]},
+                              cache="no-store")
+        return self._send(200, raw, ctype or "application/octet-stream", cache="max-age=604800")
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -1158,6 +1888,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True})
             if path == "/api/diagnose":
                 return self._send(200, ASSISTANT.diagnose())
+            if path == "/api/icon":
+                return self._icon(qs.get("u", [""])[0])
             if path.startswith("/ui/"):
                 f = UI_DIR / path[4:]
                 if f.is_file():

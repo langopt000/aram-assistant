@@ -1,11 +1,12 @@
 {
   "dataset": "high",
   "ocrEnabled": true,
-  "ocrInterval": 2.5,
+  "ocrInterval": 3.5,
+  "badCaseCapture": true,
   "region": [
-    0.18,
+    0.08,
     0.14,
-    0.58,
+    0.84,
     0.6
   ],
   "opacity": 0.92,
@@ -24,6 +25,7 @@
   "shopInterval": 2.0,
   "shopGrace": 4.5,
   "offerGrace": 10.0,
+  "offerMinTextH": 0.006755,
   "autoRecord": true,
   "chatRegion": [
     0.0,

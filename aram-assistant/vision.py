@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """纯外部屏幕识别：截取屏幕指定区域 -> Windows 自带 OCR -> 模糊匹配海克斯名称。
 
-Riot 的 LCU / Live Client Data 接口都不暴露海克斯三选一卡牌，
+Riot 的 LCU / Live Client Data 接口都不暴露海克斯选取卡牌，
 所以只能走「看屏幕」这条路（与市面上的商业插件原理一致）。
 不读取游戏内存、不截图上传、不联网传输图像。
 """
 
+import atexit
 import ctypes
 import ctypes.wintypes as wintypes
 import difflib
@@ -15,6 +16,8 @@ import re
 import struct
 import subprocess
 import tempfile
+import threading
+import time
 import unicodedata
 import zlib
 from pathlib import Path
@@ -79,8 +82,12 @@ def _write_png(path, width, height, rgb):
     Path(path).write_bytes(png)
 
 
-def grab_region(x, y, w, h, out_png):
-    """GDI BitBlt 抓屏，输出 PNG。坐标为物理像素。"""
+def grab_region(x, y, w, h, out_png, masks=()):
+    """GDI BitBlt 抓屏，输出 PNG。坐标为物理像素。
+
+    masks: 屏幕物理像素矩形 (x, y, w, h) 列表，抓到的对应区域涂黑。
+    判卡时用它遮掉聊天框——聊天文字无论字号多大都不该参与三选一判定。
+    """
     sw, sh = screen_size()
     x = max(0, min(int(x), sw - 10))
     y = max(0, min(int(y), sh - 10))
@@ -138,12 +145,141 @@ def grab_region(x, y, w, h, out_png):
     rgb[0::3] = bgra[2::4]
     rgb[1::3] = bgra[1::4]
     rgb[2::3] = bgra[0::4]
+    for mx, my, mw, mh in masks or ():
+        x0 = max(int(mx) - x, 0)
+        y0 = max(int(my) - y, 0)
+        x1 = min(int(mx + mw) - x, w)
+        y1 = min(int(my + mh) - y, h)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        blank = b"\x00" * ((x1 - x0) * 3)
+        for yy in range(y0, y1):
+            off = (yy * w + x0) * 3
+            rgb[off:off + len(blank)] = blank
     _write_png(out_png, w, h, bytes(rgb))
     return (w, h)
 
 
-def run_ocr(png_path, timeout=15):
+class _OcrWorker:
+    """常驻 PowerShell OCR 进程：WinRT 与识别器只加载一次，省掉每帧冷启动。
+
+    协议见 ocr.ps1 -Server：一行请求换一行 JSON。超时/崩溃自动重建；
+    连续失败则暂停 60s 并回退一次性脚本，避免每帧白等进程启动。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc = None
+        self._fails = 0
+        self._disabled_until = 0.0
+
+    def _kill(self):
+        p, self._proc = self._proc, None
+        if p is None:
+            return
+        try:
+            p.kill()
+        except Exception:
+            pass
+        for pipe in (p.stdin, p.stdout):
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    def _spawn(self):
+        args = [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(OCR_SCRIPT), "-Server",
+        ]
+        self._proc = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW,
+        )
+
+    def request(self, png_path, json_mode, timeout):
+        """成功返回一行响应文本；worker 不可用返回 None（调用方回退一次性脚本）。"""
+        if os.name != "nt" or not OCR_SCRIPT.exists():
+            return None
+        with self._lock:
+            if time.time() < self._disabled_until:
+                return None
+            line = None
+            for _ in range(2):
+                if self._proc is None or self._proc.poll() is not None:
+                    try:
+                        self._spawn()
+                    except Exception:
+                        self._proc = None
+                        break
+                try:
+                    req = "%s\t%s\n" % ("J" if json_mode else "T", png_path)
+                    self._proc.stdin.write(req.encode("utf-8"))
+                    self._proc.stdin.flush()
+                except Exception:
+                    self._kill()
+                    continue
+                box = {}
+                proc = self._proc
+
+                def _read():
+                    try:
+                        box["line"] = proc.stdout.readline()
+                    except Exception:
+                        box["line"] = b""
+
+                th = threading.Thread(target=_read, daemon=True)
+                th.start()
+                th.join(timeout)
+                if th.is_alive():
+                    self._kill()  # 关管道让阻塞的读线程自行退出
+                    continue
+                raw = box.get("line") or b""
+                if not raw.strip():
+                    self._kill()
+                    continue
+                line = raw.decode("utf-8", errors="ignore").strip()
+                break
+            if line is None:
+                self._fails += 1
+                if self._fails >= 2:
+                    self._disabled_until = time.time() + 60
+                    self._fails = 0
+                return None
+            self._fails = 0
+            return line
+
+    def shutdown(self):
+        with self._lock:
+            self._kill()
+
+
+_WORKER = _OcrWorker()
+atexit.register(_WORKER.shutdown)
+
+
+def _ocr_err_text(msg):
+    if "__OCR_UNAVAILABLE__" in msg:
+        return "系统未安装中文 OCR 语言包"
+    return msg.replace("__OCR_ERROR__", "")[:160]
+
+
+def run_ocr(png_path, timeout=8):
     """返回 (text, error)。"""
+    raw = _WORKER.request(png_path, False, timeout)
+    if raw is not None:
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            if "error" in data:
+                return "", _ocr_err_text(str(data["error"]))
+            if "text" in data:
+                return str(data["text"]), ""
     return _run_ps(png_path, json_mode=False, timeout=timeout)
 
 
@@ -183,26 +319,16 @@ def _run_ps(png_path, json_mode=False, timeout=15):
         return "", "OCR 失败: %s" % str(exc)[:120]
 
 
-def run_ocr_lines(png_path, timeout=15):
-    """带坐标的 OCR：返回 (lines, error)。
-
-    lines: [{"text", "x", "y", "w", "h"}]，坐标已换算回**原图**像素。
-    有了字高才能区分「卡牌大字」与「聊天/计分板小字」——两者的字号差一倍以上，
-    这是把别人的聊天广播挡在三选一之外的唯一可靠依据（名字本身完全相同）。
-    """
-    raw, err = _run_ps(png_path, json_mode=True, timeout=timeout)
-    if err:
-        return [], err
-    try:
-        data = json.loads(raw) if raw else {}
-    except Exception:
-        return [], "OCR 输出解析失败"
+def _parse_lines(data, details=None):
     if isinstance(data, list):  # 兼容只回数组的旧输出
         data = {"scale": 1, "lines": data}
     try:
         scale = float(data.get("scale") or 1) or 1.0
     except Exception:
         scale = 1.0
+    if details is not None:
+        details["scale"] = scale
+        details["language"] = str(data.get("language") or "")
     items = data.get("lines") or []
     if isinstance(items, dict):
         items = [items]
@@ -219,7 +345,34 @@ def run_ocr_lines(png_path, timeout=15):
         except Exception:
             continue
         out.append({"text": text, "x": round(x, 1), "y": round(y, 1), "w": round(w, 1), "h": round(h, 1)})
-    return out, ""
+    return out
+
+
+def run_ocr_lines(png_path, timeout=8, details=None):
+    """带坐标的 OCR：返回 (lines, error)。
+
+    lines: [{"text", "x", "y", "w", "h"}]，坐标已换算回**原图**像素。
+    有了字高才能区分「卡牌大字」与「聊天/计分板小字」——两者的字号差一倍以上，
+    这是把别人的聊天广播挡在三选一之外的唯一可靠依据（名字本身完全相同）。
+    """
+    raw = _WORKER.request(png_path, True, timeout)
+    if raw is not None:
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = None
+        if isinstance(data, dict) and "error" in data:
+            return [], _ocr_err_text(str(data["error"]))
+        if isinstance(data, (dict, list)):
+            return _parse_lines(data, details), ""
+    raw, err = _run_ps(png_path, json_mode=True, timeout=timeout)
+    if err:
+        return [], err
+    try:
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        return [], "OCR 输出解析失败"
+    return _parse_lines(data, details), ""
 
 
 _PUNCT = re.compile(r"[\s\-—_·:：,，.。!！?？'\"“”‘’()（）\[\]【】/\\+]+")
@@ -239,7 +392,7 @@ CHAT_MARKERS = (
 # 行首时间戳（聊天记录、事件列表）
 _TIME_HEAD = re.compile(r"^\s*\d{1,3}\s*[:：]\s*\d{2}")
 
-# 三选一卡牌名横向并排；命中行的横向跨度小于这个比例 → 是同一列竖排（聊天/计分板）
+# 卡牌名横向并排；命中行的横向跨度小于这个比例 → 是同一列竖排（聊天/计分板）
 OFFER_MIN_SPREAD = 0.20
 
 
@@ -268,6 +421,21 @@ def split_offer_lines(lines, min_text_h=0.0):
     return kept, dropped
 
 
+def _one_edit_apart(a, b):
+    """a 改/删一个字能否变成 b（b 比 a 最多多一个字）。OCR 错一字是最常见的错法。"""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        return sum(1 for x, y in zip(a, b) if x != y) <= 1
+    if la > lb:
+        a, b, la, lb = b, a, lb, la
+    i = 0
+    while i < la and a[i] == b[i]:
+        i += 1
+    return a[i:] == b[i + 1:]
+
+
 def match_augments(text, augment_index, limit=None, min_score=0.65):
     """把 OCR 文本模糊匹配到海克斯名称，返回按置信度排序的候选。
 
@@ -275,7 +443,8 @@ def match_augments(text, augment_index, limit=None, min_score=0.65):
     - 最长名称优先：「终极循环往复」不能被短名「循环往复」抢走（短名是长名子串时压制）。
     - 只在「像卡牌名」的短行上匹配：城邦贴纸/标语/描述等长行一律不参与，避免把贴纸认成海克斯。
       聊天/计分板里整段出现名字也不算精确命中——精确命中只认短行。
-    - 模糊匹配提高门槛（覆盖率与相似度双下限）。是否构成三选一由调用方按
+    - 模糊匹配提高门槛（覆盖率与相似度双下限）；差一字的近精确错读单独给 0.85~0.88，
+      能进多帧投票但不够单帧采纳。是否构成三选一由调用方按
       「2~3 个不同海克斯且各自 >=0.9」判定，这里只负责打分。
     """
     raw_text = str(text or "")
@@ -312,16 +481,21 @@ def match_augments(text, augment_index, limit=None, min_score=0.65):
                         continue
                     s = 0.95 if len(ln) <= len(name) + 3 else 0.5
                 else:
-                    if len(ln) > len(name) * 3:
-                        continue
-                    grams = [name[i:i + 2] for i in range(len(name) - 1)] or [name]
-                    cover = sum(1 for g in grams if g in ln) / len(grams)
-                    if cover < 0.5:
-                        continue
-                    ratio = difflib.SequenceMatcher(None, name, ln).ratio()
-                    if ratio < 0.5:
-                        continue
-                    s = 0.45 * cover + 0.55 * ratio
+                    if abs(len(ln) - len(name)) <= 1 and _one_edit_apart(name, ln):
+                        # 错一字给次强分进多帧投票；旧 gram/ratio 混合只有 ~0.71，
+                        # 够不到 0.8 门槛，4 字短名错一字就永远不弹
+                        s = 0.88 if len(ln) == len(name) else 0.85
+                    else:
+                        if len(ln) > len(name) * 3:
+                            continue
+                        grams = [name[i:i + 2] for i in range(len(name) - 1)] or [name]
+                        cover = sum(1 for g in grams if g in ln) / len(grams)
+                        if cover < 0.5:
+                            continue
+                        ratio = difflib.SequenceMatcher(None, name, ln).ratio()
+                        if ratio < 0.5:
+                            continue
+                        s = 0.45 * cover + 0.55 * ratio
                 if s > best:
                     best = s
         if best >= min_score:
@@ -340,75 +514,128 @@ def match_augments(text, augment_index, limit=None, min_score=0.65):
     return out
 
 
-def detect(region, augment_index, keep_png=False, out_png=None, min_text_h=0.0):
-    """region: 屏幕比例 (x, y, w, h)，各为 0~1。
+def evaluate_offer_lines(lines, augment_index, region_w, min_text_h=0.0):
+    """对同一组 OCR 行按指定字高门槛评估，供实时识别与坏例回放共用。"""
+    kept, dropped = split_offer_lines(lines, min_text_h)
+    text = "\n".join(ln["text"] for ln in lines)
 
-    返回 (candidates, text, error, meta)。
+    best = {}
+    for ln in kept:
+        cx = (ln["x"] + ln["w"] / 2.0) / max(1.0, region_w)
+        hits = match_augments(ln["text"], augment_index)
+        if not hits:
+            continue
+        # 一行只对应一张卡；同一文本命中“罪恶快感 / 罪恶快感！”等别名时，
+        # 不能把不同数据 id 当成不同卡。优先精确原名，再按分数和排名取舍。
+        raw = normalize(ln["text"])
+        visible = "".join(str(ln["text"] or "").split()).casefold()
+        hits.sort(key=lambda a: (
+            -("".join(str(a.get("name") or "").split()).casefold() == visible),
+            -(normalize(a.get("name")) == raw),
+            -(a.get("ocrScore") or 0),
+            a.get("rank") or 9999,
+        ))
+        hit = hits[0]
+        cur = best.get(hit["id"])
+        if cur is None or hit["ocrScore"] > cur["ocrScore"]:
+            item = dict(hit)
+            item["cx"] = round(min(1.0, max(0.0, cx)), 3)
+            item["lineH"] = ln["h"]
+            item["lineY"] = ln["y"]
+            best[hit["id"]] = item
+    cands = sorted(best.values(), key=lambda a: -(a.get("ocrScore") or 0))
+
+    strong = [c for c in cands if (c.get("ocrScore") or 0) >= 0.8]
+    if len(strong) >= 2:
+        spread = max(c["cx"] for c in strong) - min(c["cx"] for c in strong)
+        if spread < OFFER_MIN_SPREAD:
+            for c in strong:
+                dropped.append(("stack", {"text": c["name"], "h": c.get("lineH") or 0}))
+            cands = [c for c in cands if c not in strong]
+
+    ghosts = []
+    for kind, ln in dropped:
+        hit = match_augments(ln["text"], augment_index, limit=1, min_score=0.8)
+        if hit:
+            ghosts.append(
+                {
+                    "name": hit[0]["name"],
+                    "h": ln.get("h") or 0,
+                    "why": kind,
+                    "text": str(ln.get("text") or "")[:24],
+                }
+            )
+    meta = {
+        "lines": len(lines),
+        "kept": len(kept),
+        "chat": sum(1 for k, _ in dropped if k == "chat"),
+        "stack": sum(1 for k, _ in dropped if k == "stack"),
+        "minH": round(float(min_text_h or 0), 1),
+        "maxH": round(max((ln["h"] for ln in lines), default=0), 1),
+        "dropped": ghosts[:6],
+    }
+    return cands, text, meta
+
+
+def detect(region, augment_index, keep_png=False, out_png=None, min_text_h=0.0, exclude=(), capture=None):
+    """region: 屏幕比例 (x, y, w, h)，各为 0~1。exclude: 要涂黑的屏幕比例矩形列表（聊天区）。
+
+    返回 (candidates, text, error, meta)。capture 可接收实际送 OCR 的截图与原始行，供本地坏例回放。
 
     第十一轮把「聊天框里别人的海克斯被当成我的三选一」治住，靠两道判据：
     1. 字高门槛 `min_text_h`（原图像素）：三选一卡牌名是大字，聊天/计分板/击杀播报是小字。
     2. 横向离散：真卡面三张名字是横向并排的；聊天、计分板、事件列表的名字都在同一列竖排。
+    第十二轮再加一道：聊天区直接在截屏上涂黑（exclude），字号调大也读不到。
     """
     sw, sh = screen_size()
     x, y, w, h = region
     region_w = max(1.0, w * sw)
     tmp = Path(out_png) if out_png else (Path(tempfile.gettempdir()) / "aram_assistant_capture.png")
+    lines, err, ocr_details, image_size = [], "", {}, (0, 0)
+    ocr_started = None
+    captured = False
+
+    def capture_input():
+        nonlocal captured
+        if capture is None or captured:
+            return
+        captured = True
+        try:
+            image = tmp.read_bytes() if tmp.exists() else b""
+            crop_x = max(0, min(int(x * sw), sw - 10))
+            crop_y = max(0, min(int(y * sh), sh - 10))
+            capture({
+                "capturedAt": time.time(),
+                "screenSize": [sw, sh],
+                "crop": [crop_x, crop_y, image_size[0], image_size[1]],
+                "region": list(region),
+                "exclude": [list(r) for r in (exclude or ())],
+                "minTextH": float(min_text_h or 0),
+                "image": image,
+                "ocr": dict(ocr_details) | {
+                    "lines": lines,
+                    "error": err,
+                    "durationMs": round((time.perf_counter() - ocr_started) * 1000, 1) if ocr_started else 0,
+                },
+            })
+        except Exception:
+            pass
+
     try:
-        grab_region(x * sw, y * sh, w * sw, h * sh, tmp)
-        lines, err = run_ocr_lines(tmp)
+        masks = [(ex * sw, ey * sh, ew * sw, eh * sh) for ex, ey, ew, eh in (exclude or ())]
+        image_size = grab_region(x * sw, y * sh, w * sw, h * sh, tmp, masks=masks)
+        ocr_started = time.perf_counter()
+        lines, err = run_ocr_lines(tmp, details=ocr_details)
+        capture_input()
         if err:
             return [], "", err, {}
 
-        kept, dropped = split_offer_lines(lines, min_text_h)
-        text = "\n".join(ln["text"] for ln in lines)
-
-        # 逐行匹配：带上行坐标，才能判断「同一列竖排」这种聊天/计分板形态
-        best = {}
-        for ln in kept:
-            cx = (ln["x"] + ln["w"] / 2.0) / region_w
-            for hit in match_augments(ln["text"], augment_index):
-                cur = best.get(hit["id"])
-                if cur is None or hit["ocrScore"] > cur["ocrScore"]:
-                    item = dict(hit)
-                    item["cx"] = round(min(1.0, max(0.0, cx)), 3)
-                    item["lineH"] = ln["h"]
-                    best[hit["id"]] = item
-        cands = sorted(best.values(), key=lambda a: -(a.get("ocrScore") or 0))
-
-        # 同一列竖排的一堆名字（聊天框 / 计分板）不是三选一：横向跨度太小就整组丢掉
-        strong = [c for c in cands if (c.get("ocrScore") or 0) >= 0.8]
-        if len(strong) >= 2:
-            spread = max(c["cx"] for c in strong) - min(c["cx"] for c in strong)
-            if spread < OFFER_MIN_SPREAD:
-                for c in strong:
-                    dropped.append(("stack", {"text": c["name"], "h": c.get("lineH") or 0}))
-                cands = [c for c in cands if c not in strong]
-
-        # 只把「本来会当成卡牌」的行写进 meta，方便现场校准字高门槛
-        ghosts = []
-        for kind, ln in dropped:
-            hit = match_augments(ln["text"], augment_index, limit=1, min_score=0.8)
-            if hit:
-                ghosts.append(
-                    {
-                        "name": hit[0]["name"],
-                        "h": ln.get("h") or 0,
-                        "why": kind,
-                        "text": str(ln.get("text") or "")[:24],
-                    }
-                )
-        meta = {
-            "lines": len(lines),
-            "kept": len(kept),
-            "chat": sum(1 for k, _ in dropped if k == "chat"),
-            "stack": sum(1 for k, _ in dropped if k == "stack"),
-            "minH": round(float(min_text_h or 0), 1),
-            "maxH": round(max((ln["h"] for ln in lines), default=0), 1),
-            "dropped": ghosts[:6],
-        }
+        cands, text, meta = evaluate_offer_lines(lines, augment_index, region_w, min_text_h)
         return cands, text, "", meta
     except Exception as exc:
-        return [], "", "截屏失败: %s" % str(exc)[:120], {}
+        lines, err = [], "截屏失败: %s" % str(exc)[:120]
+        capture_input()
+        return [], "", err, {}
     finally:
         if not keep_png and not out_png and tmp.exists():
             try:

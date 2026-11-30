@@ -248,7 +248,7 @@ html[data-theme="light"] .ohead .ot b{color:var(--gold)}
 .oclock{flex:none;font-size:10px;font-weight:800;color:var(--accent);letter-spacing:.4px;font-variant-numeric:tabular-nums}
 body.compact.collapsed .oclock{display:none}
 .has-offer .obadge{background:linear-gradient(135deg,var(--gold-bright),var(--gold));color:#1a1206}
-/* 收起时来了新卡：胶囊金边脉冲，避免错过三选一 */
+/* 收起时来了新卡：胶囊金边脉冲，避免错过选卡 */
 @keyframes offerPulse{0%,100%{box-shadow:0 4px 18px rgba(0,0,0,.45),0 0 0 0 rgba(200,170,110,.0)}
   50%{box-shadow:0 4px 18px rgba(0,0,0,.45),0 0 14px 2px rgba(200,170,110,.45)}}
 body.compact.collapsed.has-offer .ohead{border-color:var(--gold);animation:offerPulse 1.6s ease-in-out infinite}
@@ -270,6 +270,7 @@ html[data-theme="light"] .aug.best{background:linear-gradient(160deg,rgba(168,13
 .aug.enter{animation:augIn .28s ease both}
 body.compact .aug.enter:nth-child(2){animation-delay:.05s}
 body.compact .aug.enter:nth-child(3){animation-delay:.1s}
+body.compact .aug.enter:nth-child(4){animation-delay:.15s}
 body.compact .aug.best .metric b{font-size:13px}
 body.compact .aug.best .aug-act .btn{background:linear-gradient(135deg,var(--gold-bright),var(--gold));color:#1a1206;border-color:var(--gold);font-weight:700}
 body.compact .aug.best .aug-act .btn:hover{filter:brightness(1.1)}
@@ -290,7 +291,7 @@ body.compact.has-offer #cardAug{order:5} body.compact.has-offer #cardBuild{order
 body.compact.phase-game:not(.has-offer) #cardBuild{order:5} body.compact.phase-game:not(.has-offer) #cardAug{order:15} body.compact.phase-game:not(.has-offer) #cardChamp{order:25}
 /* 对局中收起与决策无关的杂项 */
 body.compact:not(.phase-select) #cardChamp .btnrow,body.compact:not(.phase-select) #benchHint{display:none}
-body.compact #buildNotes,body.compact #counterBox,body.compact #ocrDebug{display:none}
+body.compact #buildNotes,body.compact #counterBox,body.compact #ocrDebug,body.compact #badCaseHint{display:none}
 body.compact #buildHead .kv:nth-child(n+3){display:none}
 body.compact.phase-game:not(.has-offer) #augHint{display:none}
 body.compact.phase-game:not(.has-offer) #selectedChips{display:flex}
@@ -381,7 +382,7 @@ body.compact.collapsed .toasts{display:none}
     <div id="diagList" class="body"><div class="hint">正在检查...</div></div>
     <div id="diagHint" class="body hint" style="border-top:1px solid var(--line)"></div>
     <div class="body hint" style="border-top:1px solid var(--line)">
-      客户端大厅 / 主页面按设计<b>不会</b>弹浮窗；进入英雄选择会弹出。对局中平时收成小胶囊，打开商店或出现海克斯三选一时自动展开。想立刻验证就点「立即弹出浮窗」——它会强行置顶显示，跟游戏阶段无关。
+      客户端大厅 / 主页面按设计<b>不会</b>弹浮窗；进入英雄选择会弹出。对局中平时收成小胶囊，打开商店或出现海克斯选取时自动展开。想立刻验证就点「立即弹出浮窗」——它会强行置顶显示，跟游戏阶段无关。
     </div>
     <div class="btnrow">
       <button class="btn sm pri" id="btnTestOverlay">立即弹出浮窗</button>
@@ -408,7 +409,7 @@ body.compact.collapsed .toasts{display:none}
   <!-- 海克斯 -->
   <section class="card full-only" id="cardAug">
     <div class="hd">
-      <h2>2 · 海克斯三选一</h2>
+      <h2>2 · 海克斯选取</h2>
       <span class="tag" id="stageTag">第 1 次</span>
       <span class="tag" id="ocrTag">OCR 待命</span>
     </div>
@@ -417,9 +418,12 @@ body.compact.collapsed .toasts{display:none}
     <div class="chips" id="selectedChips"></div>
     <div class="btnrow">
       <button class="btn sm" id="btnOcrNow">重新识别</button>
+      <button class="btn sm" id="btnBadCaseToggle" title="开启后缓存最近几帧识别证据">采集：关</button>
+      <button class="btn sm" id="btnSaveBadCase" title="把最近几帧截图、OCR 原文和投票过程保存到本机" disabled>保存问题</button>
       <button class="btn sm" id="btnAddAugment">手动选择</button>
       <button class="btn sm" id="btnClearAug">清空</button>
     </div>
+    <div class="hint" id="badCaseHint" style="margin-top:6px">自动采集默认开启。检测到识别异常会自动保存并分析；点「保存问题」可立即留存当前几帧。只存本机，最多保留 5 次。</div>
     <details id="ocrDebug">
       <summary>OCR 识别原文 / 状态</summary>
       <div class="log" id="ocrLog">暂无</div>
@@ -448,7 +452,7 @@ body.compact.collapsed .toasts{display:none}
     <div class="body hint" style="border-bottom:1px solid var(--line)">
       <b>快速上手</b><br>
       1 · 已绑定开机自启：打开 League 客户端后助手会被自动拉起，无需手动运行。<br>
-      2 · 进入英雄选择时自动弹出浮窗；对局中平时收成右上角小胶囊，打开商店或出现海克斯三选一时自动展开，离开后自动收起。<br>
+      2 · 进入英雄选择时自动弹出浮窗；对局中平时收成右上角小胶囊，打开商店或出现海克斯选取时自动展开，离开后自动收起。<br>
       3 · 海克斯卡牌出现时会自动识别；识别不准可微调识别区域，或直接手动添加。<br>
       4 · 卡牌会显示「本英雄搭配胜率、第 N 次阶段胜率、与已选海克斯的组合胜率」，并按综合分排序标记首选。<br>
       5 · 选定海克斯后第 3 块会切换为该海克斯的专属出装顺序；「下一件」下面直接列出这一件胜率最高的 3 个选择。<br>
@@ -534,7 +538,11 @@ const num = v => Number(v||0);
 const ROLE_CN = {Assassin:'刺客',Fighter:'战士',Mage:'法师',Marksman:'射手',Support:'辅助',Tank:'坦克'};
 const rolesCn = list => (list||[]).map(r=>ROLE_CN[r]||r).join('/');
 function badge(t){ return '<span class="badge" data-t="'+esc(t||'')+'">'+esc(t||'-')+'</span>'; }
-function icon(u,cls){ return u ? '<img class="'+cls+'" src="'+esc(u)+'" alt="" loading="lazy">' : '<span class="'+cls+'"></span>'; }
+// 图标统一经本地服务转发并落盘缓存（见 datafeed「图标本地缓存」）：浮窗的浏览器配置每次启动都是新的、
+// 没有缓存，每局都要重下几十张；系统代理一出问题（Clash 没开但系统代理还指向它）外链图片就整面空白。
+// 离线演示（本地服务没起来、页面直接用 DEMO_STATE）时没有本地服务，仍直连数据源站。
+function imgSrc(u){ return (!demo && /^https?:\/\//.test(u)) ? '/api/icon?u='+encodeURIComponent(u) : esc(u); }
+function icon(u,cls){ return u ? '<img class="'+cls+'" src="'+imgSrc(u)+'" alt="" loading="lazy">' : '<span class="'+cls+'"></span>'; }
 function stat(label,val,color,cls){
   return '<div class="stat '+(cls||'')+'"><b class="'+(color||'')+'">'+esc(val)+'</b><span class="mini">'+esc(label)+'</span></div>';
 }
@@ -979,6 +987,21 @@ function render(){
   setText('ocrLog', ((st.ocrText||'') + (st.ocrError?'\n[状态] '+st.ocrError:'') + (st.chatText?'\n[聊天] '+st.chatText:'') + (st.chatError?'\n[聊天状态] '+st.chatError:'') + mLines) || '暂无');
   setText('btnOcrToggle', st.ocrEnabled?'已开启':'已关闭');
   $('btnOcrToggle').classList.toggle('on',!!st.ocrEnabled);
+  const bc = st.badCaseCapture||{};
+  const ba = bc.auto||{};
+  const captureOn = bc.enabled===true;
+  const buffered = Number(bc.bufferedFrames||0);
+  const fixText = ba.lastFix&&ba.lastFix.status==='committed' ? '自动修复已保留'
+    : ba.lastFix&&ba.lastFix.status==='rolled_back' ? '自动修复未通过验证，已回滚'
+    : ba.observing ? '自动修复正在观察' : '';
+  setText('btnBadCaseToggle', captureOn?'采集：开':'采集：关');
+  $('btnBadCaseToggle').classList.toggle('on',captureOn);
+  setText('btnSaveBadCase', captureOn && buffered ? '保存问题（'+buffered+'）' : '保存问题');
+  $('btnSaveBadCase').disabled = !captureOn;
+  $('btnSaveBadCase').title = captureOn ? ('自动异常会自动保存；也可立即保存最近 '+buffered+' 帧') : '请先开启识别采集';
+  setText('badCaseHint', ba.lastAnalysis&&ba.lastAnalysis.summary ? ('自动分析：'+ba.lastAnalysis.summary+(fixText?' · '+fixText:''))
+    : (captureOn ? ('自动采集已开启；异常会自动保存并分析。当前缓冲 '+buffered+' 帧，最多保留 5 次。')
+      : '自动采集已关闭；开启后异常会自动保存并分析，只存本机。'));
   const autoOn = st.autoOverlay !== false;   // 演示数据缺字段时按默认开启处理
   setText('btnAutoOverlay', autoOn?'已开启':'已关闭');
   $('btnAutoOverlay').classList.toggle('on',autoOn);
@@ -1014,7 +1037,7 @@ function render(){
   $('btnOverlay').classList.toggle('on',!!st.overlayActive);
   setText('btnClick', st.clickThrough?'穿透已开':'穿透已关');
   $('btnClick').classList.toggle('on',!!st.clickThrough);
-  const r = st.region||[0.18,0.14,0.64,0.60];
+  const r = st.region||[0.08,0.14,0.84,0.60];
   ['rx','ry','rw','rh'].forEach((id,i)=>{ $(id).value = r[i]; });
   setText('logBox', (st.logs||[]).map(l=>'['+l.t+'] '+l.msg).join('\n') || '暂无日志');
 }
@@ -1041,11 +1064,43 @@ $('btnOpenConsole').onclick = ()=> window.open('http://127.0.0.1:8765/','_blank'
 
 // ---------- 交互 ----------
 $('btnTheme').onclick = ()=> ctrl('setTheme', document.documentElement.getAttribute('data-theme')==='light'?'dark':'light');
-$('btnRefresh').onclick = ()=>{ fetch('/api/refresh',{method:'POST',body:'{}'}); setTimeout(poll,600); };
+$('btnRefresh').onclick = ()=>{ toast('正在重新识别并同步数据...'); fetch('/api/refresh',{method:'POST',body:'{}'}).catch(()=>toast('无法连接助手服务',{bad:true})); setTimeout(poll,600); };
 $('btnOcrNow').onclick = async ()=>{
-  $('ocrTag').textContent='识别中...';
-  try{ const r = await fetch('/api/ocr',{method:'POST',body:'{}'}); await r.json(); }catch(e){}
+  const b=$('btnOcrNow'); b.disabled=true; $('ocrTag').textContent='识别中...';
+  try{
+    const r = await fetch('/api/ocr',{method:'POST',body:'{}'});
+    const j = await r.json();
+    if(!j.ok) toast(j.error||'识别失败',{bad:true});
+    else if((j.accepted||[]).length) toast('识别到 '+j.accepted.length+' 张海克斯');
+    else if((j.candidates||[]).length) toast('读到卡名，但还没凑齐本轮卡面',{bad:true});
+    else {
+      const n=(j.meta&&j.meta.lines)||0;
+      toast(n ? '这次没读出卡名（OCR 读到 '+n+' 行文字），可再点一次或检查识别区' : '画面里没有卡名',{bad:true});
+    }
+  }catch(e){ toast('无法连接助手服务',{bad:true}); }
+  b.disabled=false; poll();
+};
+$('btnBadCaseToggle').onclick = async ()=>{
+  if(demo){ toast('演示模式不能保存识别证据',{bad:true}); return; }
+  const enable = !(S.badCaseCapture&&S.badCaseCapture.enabled);
+  try{
+    const r = await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'setBadCaseCapture',value:enable})});
+    const j = await r.json();
+    if(!j.ok) toast(j.error||'切换采集失败',{bad:true});
+    else toast(enable?'已开启自动采集，异常会自动保存并分析':'已关闭自动采集，并清空待保存帧');
+  }catch(e){ toast('无法连接助手服务',{bad:true}); }
   poll();
+};
+$('btnSaveBadCase').onclick = async ()=>{
+  if(demo){ toast('演示模式不能保存识别证据',{bad:true}); return; }
+  const b=$('btnSaveBadCase'); b.disabled=true;
+  try{
+    const r = await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'saveBadCase'})});
+    const j = await r.json();
+    if(!j.ok) toast(j.error||'保存失败',{bad:true});
+    else toast('已保存 '+j.frames+' 帧，可以告诉 AI 排查了');
+  }catch(e){ toast('无法连接助手服务',{bad:true}); }
+  b.disabled=false; poll();
 };
 $('btnClearAug').onclick = ()=> ctrl('clearAugments');
 $('btnClearManual').onclick = ()=> ctrl('clearManual');
@@ -1098,7 +1153,7 @@ document.querySelectorAll('[data-stage]').forEach(b=> b.onclick = ()=> ctrl('set
 $('btnToggle').onclick = toggleOverlay;
 $('btnFullO').onclick = ()=> window.open('http://127.0.0.1:8765/','_blank');
 $('btnThemeO').onclick = ()=> ctrl('setTheme', document.documentElement.getAttribute('data-theme')==='light'?'dark':'light');
-$('btnRefreshO').onclick = ()=>{ fetch('/api/refresh',{method:'POST',body:'{}'}); setTimeout(poll,600); };
+$('btnRefreshO').onclick = ()=>{ toast('正在重新识别并同步数据...'); fetch('/api/refresh',{method:'POST',body:'{}'}).catch(()=>toast('无法连接助手服务',{bad:true})); setTimeout(poll,600); };
 ['rx','ry','rw','rh'].forEach(id=> $(id).onchange = ()=> ctrl('setRegion', ['rx','ry','rw','rh'].map(k=>Number($(k).value))));
 
 function openSearch(kind){

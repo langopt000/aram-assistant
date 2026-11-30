@@ -2,6 +2,7 @@
 data/cache/
 data/hl_*/
 data/*.log
+data/bad_cases/
 data/watcher.stop
 data/*.tmp
 

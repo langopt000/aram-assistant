@@ -16,14 +16,17 @@
 import gzip
 import hashlib
 import json
+import socket
 import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 BASE = "https://data.aramkit.cn"
+BASE_HOST = "data.aramkit.cn"
 LOCALE = "zh-CN"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36"
 
@@ -69,27 +72,221 @@ CAT_CN = {
 }
 
 
+_HEADERS = {
+    "User-Agent": UA,
+    "Accept-Encoding": "gzip",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "Origin": "https://aramkit.cn",
+    "Referer": "https://aramkit.cn/",
+}
+_ICON_HEADERS = {"User-Agent": UA, "Accept-Encoding": "gzip", "Referer": "https://aramkit.cn/"}
+
+# 系统代理（Windows「设置 → 代理」，Clash 等工具会写）不可达时，到这个时间点之前一律直连；到期后
+# 重新按系统代理走，代理恢复了就自动切回去。
+_DIRECT_TTL = 600
+_direct_until = 0.0   # 0 = 没有在直连期；非 0 = 期间直连、到期后先探代理端口
+_probe_lock = threading.Lock()
+_net_lock = threading.Lock()
+_net_events = []       # 最近的网络回退记录，给自检面板看
+on_net_event = None    # 可选回调 fn(msg)，app 启动时接上自己的日志
+
+
+def _note(msg):
+    with _net_lock:
+        _net_events.append("%s %s" % (time.strftime("%H:%M:%S"), msg))
+        del _net_events[:-8]
+    cb = on_net_event
+    if cb:
+        try:
+            cb(msg)
+        except Exception:
+            pass
+
+
+def _system_proxy():
+    try:
+        p = urllib.request.getproxies()
+    except Exception:
+        return ""
+    return p.get("https") or p.get("http") or ""
+
+
+def _opener(direct):
+    handlers = [urllib.request.HTTPSHandler(context=_SSL)]
+    if direct:
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
+
+
+def _proxy_alive(proxy, timeout=1.5):
+    """只探系统代理的端口能不能建立 TCP 连接，不发包。
+
+    Clash 一类的本地代理在运行时就接受连接；端口没人听会立刻被拒；指向不可达地址的黑洞型代理
+    会挂住，所以必须带短超时。地址解析不出来时按「活着」处理，交给正常请求路径去判断。
+    """
+    try:
+        p = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        host, port = p.hostname, p.port or (443 if p.scheme == "https" else 80)
+        if not host:
+            return True
+    except Exception:
+        return True
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def _window_expired():
+    """直连期到期时判断接下来走哪条路（可能顺手续期）。只有第一个到这里的线程做探测，其余等结果。"""
+    global _direct_until
+    if not _direct_until or time.time() < _direct_until:
+        return  # 从没回退过，或还在直连期内
+    with _probe_lock:
+        if not _direct_until or time.time() < _direct_until:
+            return
+        proxy = _system_proxy()
+        if not proxy:
+            _direct_until = 0.0  # 用户把系统代理关了：直连本来就是现在的系统配置，不用再记着
+            return
+        if not _proxy_alive(proxy):
+            _direct_until = time.time() + _DIRECT_TTL
+            _note("系统代理 %s 仍不可达，继续直连 %d 分钟" % (proxy, _DIRECT_TTL // 60))
+        else:
+            _direct_until = 0.0
+            _note("系统代理 %s 已恢复，恢复经代理访问" % proxy)
+
+
+def _open(url, headers, timeout):
+    """请求 url 并返回响应。
+
+    Python 在 Windows 上会沿用系统代理；Clash 没开（或已退出但代理开关还开着）时，带代理的请求在
+    连接层直接被拒。实测这种状态下数据同步要重试到超时才回落旧缓存，启动要等 68 秒。
+    所以连接层失败且本机确实配了系统代理时，改为直连再试一次；直连通了就在 _DIRECT_TTL 内直连，
+    到期后先探一下代理端口（见 _window_expired）再决定走哪边。
+
+    每次尝试都新建请求对象：代理处理器会原地改写它（host 换成代理、补隧道目标），复用的话
+    第二次「直连」仍然会连到那个坏代理上。
+    """
+    global _direct_until
+    _window_expired()
+    direct = time.time() < _direct_until
+    if direct:
+        try:
+            return _opener(True).open(urllib.request.Request(url, headers=headers), timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except Exception:
+            _direct_until = 0.0  # 直连也不通了（比如换了网络）：下一个请求重新两边都试
+            raise
+    try:
+        return _opener(False).open(urllib.request.Request(url, headers=headers), timeout=timeout)
+    except urllib.error.HTTPError:
+        raise  # 连上了但对端返回错误状态：与代理无关，按原样抛出
+    except Exception as first:
+        if not _system_proxy():
+            raise
+        try:
+            resp = _opener(True).open(urllib.request.Request(url, headers=headers), timeout=timeout)
+        except Exception:
+            raise first  # 直连也不通：抛最初那个错，别把真实原因（比如断网）吞掉
+        _direct_until = time.time() + _DIRECT_TTL
+        _note("系统代理 %s 不可达（%s），改为直连，%d 分钟后再探测" % (
+            _system_proxy(), type(first).__name__, _DIRECT_TTL // 60))
+        return resp
+
+
 def _http(path, timeout=25):
     url = BASE + "/" + path.lstrip("/")
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": UA,
-            "Accept-Encoding": "gzip",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-            "Origin": "https://aramkit.cn",
-            "Referer": "https://aramkit.cn/",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout, context=_SSL) as resp:
+    with _open(url, _HEADERS, timeout) as resp:
         raw = resp.read()
         if resp.headers.get("Content-Encoding") == "gzip":
             raw = gzip.decompress(raw)
     return raw
 
 
+def net_status():
+    """自检面板用：系统代理配置、当前是否在直连、图标缓存数量。"""
+    proxy = _system_proxy()
+    left = _direct_until - time.time()
+    return {
+        "systemProxy": proxy,
+        "direct": left > 0,
+        "directSecondsLeft": max(0, int(left)) if left > 0 else 0,
+        "cachedIcons": icon_cache_count(),
+        "events": list(_net_events),
+    }
+
+
 def _cache_path(key):
     return CACHE / (hashlib.sha1(key.encode("utf-8")).hexdigest() + ".json")
+
+
+# ---------- 图标本地缓存 ----------
+# 浮窗里的图片地址都在 data.aramkit.cn 上。浮窗用的是每次启动都重建的浏览器配置，没有缓存，
+# 每局都要重新下几十张；系统代理一出问题就整面空白。所以统一由本地服务转发并落盘：
+# 图片地址带内容哈希，内容不会变，缓存永久有效。
+ICON_CACHE = CACHE / "icons"
+ICON_TYPES = {
+    ".webp": "image/webp",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+}
+
+
+def is_icon_url(url):
+    """只接受数据源站 /assets/ 下的图片，别让这个口子变成通用代理。"""
+    try:
+        p = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    return p.scheme == "https" and p.netloc == BASE_HOST and p.path.startswith("/assets/")
+
+
+def icon_cache_path(url):
+    ext = Path(urllib.parse.urlparse(url).path).suffix.lower()
+    if ext not in ICON_TYPES:
+        ext = ".img"
+    return ICON_CACHE / (hashlib.sha1(url.encode("utf-8")).hexdigest() + ext)
+
+
+def icon_cache_count():
+    try:
+        return sum(1 for _ in ICON_CACHE.iterdir())
+    except Exception:
+        return 0
+
+
+def fetch_icon(url, timeout=10):
+    """取一张图标，返回 (内容, Content-Type)。上游失败但有旧缓存时返回旧缓存；都没有则抛异常。"""
+    if not is_icon_url(url):
+        raise ValueError("not an icon url")
+    cf = icon_cache_path(url)
+    try:
+        with _open(url, _ICON_HEADERS, timeout) as resp:
+            raw = resp.read()
+            if resp.headers.get("Content-Encoding") == "gzip":
+                raw = gzip.decompress(raw)
+        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if not ctype or ctype == "application/octet-stream":
+            ctype = ICON_TYPES.get(cf.suffix, "application/octet-stream")
+        if raw:
+            try:
+                ICON_CACHE.mkdir(parents=True, exist_ok=True)
+                tmp = cf.with_suffix(cf.suffix + ".tmp")
+                tmp.write_bytes(raw)
+                tmp.replace(cf)
+            except Exception:
+                pass  # 缓存写不进去不影响显示
+            return raw, ctype
+    except Exception:
+        if cf.is_file():
+            return cf.read_bytes(), ICON_TYPES.get(cf.suffix, "application/octet-stream")
+        raise
 
 
 def fetch_json(path, ttl=21600, force=False):
