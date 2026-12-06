@@ -349,7 +349,7 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 - 启动链路：`启动助手.bat` → `runtime\python.exe show_overlay.py`（`sys.executable` 推导 pythonw，守护/服务全部落在 runtime 内）；`退出助手.bat` → `stop.py` 写 `data/watcher.stop` 并 POST `quit`；`诊断启动.bat` → 控制台跑 `app.py` 看报错。
 - 配套代码改动：`app.py` 新增 `quit` 动作（`SERVER` 全局 + `_shutdown_server()` 线程调 `shutdown()`）；`watcher.py` 停止分支改为无条件 POST `quit`（能停掉 show_overlay 直接拉起的服务），自动拉起前复查 `STOP_FLAG` 防退出竞态；`show_overlay.py` 超时提示不再指向 start.bat。
 - 验证：embeddable 解释器 stdlib（ssl/ctypes/http.server 等）+ 全部模块 py_compile + 整体 import 通过；zip 解压回测两次均 ok；`quit` 在 8799 端口独立验证服务干净退出（不碰用户 8765 实例）。
-- 坑：`stop.py` 早期版本模块级直接执行，被 import 时会对 8765 发 quit —— 已加 `__main__` 守卫；测试脚本不要 import 带副作用的入口。bat 用 UTF-8 无 BOM + 首行 `chcp 65001`；zip 内中文文件名靠 Python zipfile 的 UTF-8 标志，Win10/11 资源管理器可正常解压。
+- 坑：`stop.py` 早期版本模块级直接执行，被 import 时会对 8765 发 quit —— 已加 `__main__` 守卫；测试脚本不要 import 带副作用的入口。**bat 必须用 CRLF 换行**（UTF-8 无 BOM + 首行 `chcp 65001`）—— 纯 LF 会让 cmd.exe 解析时行边界错位，中文 UTF-8 字节被切断后冒出 `Q1`/`AM` 之类碎片当成命令执行，报「不是内部或外部命令」。详见第十六轮·续四。zip 内中文文件名靠 Python zipfile 的 UTF-8 标志，Win10/11 资源管理器可正常解压。
 
 **2026-11-11 第七轮（已选海克斯自动记录，修手动依赖）**
 - 发现：真机截图左下聊天有系统广播「04:49 本人 (诺克萨斯统领) 已选择了沃格勒特的巫师帽.」——选取会进聊天，名字是纯文本，可走现有 OCR 管线，无需读内存。
@@ -491,7 +491,7 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 - 验证：
   - 全新解压目录（`E:\78zaoCoding\_pkgtest`，已删）用包内 `runtime\python.exe`：10 个模块语法校验通过；`engine`/`league`/`vision`/`window`/`datafeed` 导入通过；`datafeed.fetch_json('data/versions.json', force=True)` 联网取数成功（`latest=16.23`）、`data/cache` 自动创建。
   - `selfcheck.py` 本机实跑两轮：客户端未启动 → 1 项待处理（exit 1，文案正确）；客户端运行 → 7 项全绿（exit 0）。
-  - zip `testzip()` OK；包内 `selfcheck.py`/`app.py`/`ui/index.html`/`ocr.ps1` 与源码 sha256 一致；`体检.bat` 与既有三个 bat 同构（UTF-8 无 BOM + LF + `chcp 65001`）。
+  - zip `testzip()` OK；包内 `selfcheck.py`/`app.py`/`ui/index.html`/`ocr.ps1` 与源码 sha256 一致；`体检.bat` 与既有三个 bat 同构（UTF-8 无 BOM + **`chcp 65001`；换行当时误用 LF，续四已改 CRLF**）。
 
 **2026-12-06 第十六轮·续（别人机器上「浮窗不置顶、进游戏就没」）**
 - 现象：发行包发到朋友电脑，浮窗在大厅能看到，一进游戏就消失。
@@ -531,6 +531,20 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 - 踩坑：`platform.release()` **不可用** —— Python 3.11 对 Win11 也返回 `"10"`（读 `RtlGetVersion`，Win11 内部版本号仍以 10.0 开头），会把本机误报成 Win10、直接误导排查。改按官方口径判定：**build ≥ 22000 → Windows 11**，≥ 10240 → Windows 10。
 - 本机验证（单屏，零回归）：`DPI_MODE = v2`；`target_monitor()` = `(0,0,2560,1440)`；`xy_for('right')` = `(2144,-16,400,820)` 与旧代码一致；`effective_chrome()` 仍为 32；体检 12 项全绿、正确报「Windows 11（内部版本 26300）· 缩放 125% · 1 个显示器」。
 - 发行包重建：51 文件 / 10.81 MB / testzip OK；全新目录解压回测（语法校验、DPI v2、显示器跟随、`probe_env()`）通过。
+
+**2026-12-06 第十六轮·续四（朋友发来体检截图 → 修 bat 换行 + 修正「屏幕外」误报）**
+- 朋友截图暴露两件事：
+  1. **bat 换行 bug（我的疏漏）**：截图顶部报 `'Q1' 不是内部或外部命令` / `'AM' 不是内部或外部命令`。根因是**四个 bat 全部用的纯 LF 换行** + UTF-8 中文 `title` 行 —— cmd.exe 按字节偏移解析时行边界错位，中文 UTF-8 字节被切断后当成命令执行。
+     - 已复现：同内容 bat，纯 LF 报 `'ul' 不是内部或外部命令` + 乱码碎片，CRLF 干净通过。
+     - 教训：上一轮我只做了「格式与现有 bat 一致」的**静态核对就放过**，没真正执行（当时 PowerShell 工具禁用 cmd）。**bat 这类要交给 cmd 解析的文件，必须实跑验证，不能只看格式。**
+     - 修复：四个 bat 全部改 CRLF；实跑 `体检.bat` 顶部不再有任何报错，12 项全绿。
+  2. **朋友跑的是旧包（`a879aff`）**：截图里**没有「系统环境」项**（续三才加的），所以他看到的两条结论都要用新包重测才有意义。
+- **修正上一轮的判断**：用户确认朋友是 **125% 缩放**。据此换算：
+  - 旧体检报屏幕 `2048×1152` —— 这是**未设 DPI 感知时量到的逻辑分辨率**；×1.25 → 真实物理屏 `2560×1440`（与本机完全相同）。
+  - 浮窗矩形 `(2289,0)-(2549,1410)` 右边距 11px、下边距 30px —— **完全在屏幕内**。
+  - 旧体检拿**物理像素**的 `overlayBounds` 去比**逻辑分辨率**的屏幕尺寸 → 「跑到屏幕外」是**误报**。续三的 `probe_env()` 已把 DPI 感知提到 `probe_windows()` 之前，修掉了这个口径不一致。
+- 结论修正：朋友机器与本机**硬件规格一致**（2560×1440 @ 125%），「进游戏就没」**不是**缩放/分辨率导致；置顶那项是绿的（浮窗在游戏之上），所以也不是置顶失效。**标题栏没裁掉**是唯一实打实待确认项 —— 需用新包重测。
+- 发行包重建：51 文件 / 10.81 MB / testzip OK；包内四个 bat 全部 CRLF（纯 LF = 0）；全新目录解压后**实跑** `体检.bat` 通过。
 
 
 ---
