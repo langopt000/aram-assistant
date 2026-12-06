@@ -13,6 +13,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import json
 import os
+import platform
 import shutil
 import socket
 import subprocess
@@ -52,6 +53,77 @@ class _RECT(ctypes.Structure):
 
 class _POINT(ctypes.Structure):
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+def probe_env():
+    """系统版本 / 缩放 / 显示器数量。
+
+    朋友机器和你机器的差异往往就在这三项：Win10 与 Win11 的窗口非客户区行为不同，
+    缩放不是 100% 时标题栏高度和 Chromium 的逻辑像素换算都会变，多屏则会让浮窗
+    被摆到没在看的那块屏上。全部只读。
+    """
+    info = {
+        "os": "未知",
+        "build": "",
+        "scale": 1.0,
+        "monitors": 1,
+        "virtual": None,
+        "dpi_mode": "",
+    }
+    try:
+        info["build"] = platform.version() or ""
+    except Exception:
+        pass
+    # 不能用 platform.release()：Python 3.11 对 Win11 也返回 "10"
+    # （它读 RtlGetVersion，Win11 内部版本号仍以 10.0 开头），会把 Win11 误报成 Win10。
+    # 官方口径：build >= 22000 是 Windows 11。
+    build_no = 0
+    try:
+        parts = (info["build"] or "").split(".")
+        if len(parts) >= 3:
+            build_no = int(parts[2])
+    except Exception:
+        build_no = 0
+    if build_no >= 22000:
+        info["os"] = "Windows 11"
+    elif build_no >= 10240:
+        info["os"] = "Windows 10"
+    elif build_no:
+        info["os"] = "Windows（内部版本 %d）" % build_no
+    else:
+        info["os"] = "Windows（版本未知）"
+    if os.name != "nt":
+        return info
+    try:
+        user32 = ctypes.windll.user32
+        # 体检是独立进程，先设 DPI 感知再量，否则拿到的是被系统虚拟化过的值
+        try:
+            fn = user32.SetProcessDpiAwarenessContext
+            fn.argtypes = [ctypes.c_void_p]
+            fn.restype = wintypes.BOOL
+            if fn(ctypes.c_void_p(-4)):
+                info["dpi_mode"] = "v2"
+        except Exception:
+            pass
+        if not info["dpi_mode"]:
+            try:
+                user32.SetProcessDPIAware()
+                info["dpi_mode"] = "system"
+            except Exception:
+                pass
+        hdc = user32.GetDC(0)
+        lpx = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)  # LOGPIXELSX
+        user32.ReleaseDC(0, hdc)
+        info["scale"] = (lpx or 96) / 96.0
+        info["monitors"] = int(user32.GetSystemMetrics(80))  # SM_CMONITORS
+        # SM_XVIRTUALSCREEN=76, SM_YVIRTUALSCREEN=77, SM_CXVIRTUALSCREEN=78, SM_CYVIRTUALSCREEN=79
+        info["virtual"] = (
+            int(user32.GetSystemMetrics(76)), int(user32.GetSystemMetrics(77)),
+            int(user32.GetSystemMetrics(78)), int(user32.GetSystemMetrics(79)),
+        )
+    except Exception:
+        pass
+    return info
 
 
 def probe_windows():
@@ -219,6 +291,24 @@ def main():
     state = {}
     diag = {}
 
+    # ⓪ 系统环境（Win10/Win11、缩放、显示器数量——朋友机器和你机器的差异都在这）
+    env = probe_env()
+    scale = env.get("scale") or 1.0
+    mon_n = env.get("monitors") or 1
+    virt = env.get("virtual")
+    os_txt = env.get("os") or "未知"
+    if env.get("build"):
+        os_txt += "（内部版本 %s）" % env["build"].split(".")[-1]
+    if scale == 1.0:
+        line(OK_MARK, "系统环境", "%s · 缩放 100%% · %d 个显示器" % (os_txt, mon_n))
+    else:
+        line("-", "系统环境", "%s · 缩放 %d%% · %d 个显示器" % (
+            os_txt, int(round(scale * 100)), mon_n))
+    if mon_n > 1:
+        print("      （多屏：浮窗会跟着游戏所在的那块屏走；若游戏在副屏请确认浮窗也在副屏）")
+        if virt:
+            print("      （虚拟桌面范围 (%d,%d) 起 %dx%d）" % (virt[0], virt[1], virt[2], virt[3]))
+
     # ① 助手服务
     try:
         api("/api/health", timeout=3)
@@ -360,11 +450,19 @@ def main():
     else:
         l, t, r, b = (list(bounds) + [0, 0, 0, 0])[:4]
         sw, sh = scr
-        if l >= -50 and t >= -50 and r <= sw + 50 and b <= sh + 50:
-            line(OK_MARK, "浮窗位置", "在屏幕内 (%d,%d)-(%d,%d)" % (l, t, r, b))
+        # 多屏时浮窗本来就不该在主屏上：按虚拟桌面范围判断，避免误报
+        if virt and mon_n > 1:
+            ok = (l >= virt[0] - 50 and t >= virt[1] - 50
+                  and r <= virt[0] + virt[2] + 50 and b <= virt[1] + virt[3] + 50)
+            scope = "虚拟桌面"
+        else:
+            ok = l >= -50 and t >= -50 and r <= sw + 50 and b <= sh + 50
+            scope = "屏幕"
+        if ok:
+            line(OK_MARK, "浮窗位置", "在%s内 (%d,%d)-(%d,%d)" % (scope, l, t, r, b))
         else:
             line(BAD_MARK, "浮窗位置",
-                 "跑到屏幕外了 (%d,%d)-(%d,%d)，屏幕 %dx%d" % (l, t, r, b, sw, sh),
+                 "跑到%s外了 (%d,%d)-(%d,%d)，屏幕 %dx%d" % (scope, l, t, r, b, sw, sh),
                  "浏览器打开 http://127.0.0.1:8765/ 把浮窗位置改一下；"
                  "或双击「退出助手.bat」后重新启动")
             problems.append("浮窗位置")

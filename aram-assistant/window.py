@@ -46,6 +46,44 @@ WS_THICKFRAME = 0x00040000
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
+
+def _setup_dpi():
+    """把进程设成 Per-Monitor DPI Aware v2（拿不到就逐级降级）。
+
+    为什么必须这样做：旧代码只在 screen_size() 里调 SetProcessDPIAware()，那是
+    「系统 DPI 感知」——只认主显示器的缩放。Chromium 的 --app 窗口是 Per-Monitor
+    感知的，在 Win10 多显示器 / 各屏缩放不同的机器上，我们量到的窗口矩形和裁剪区域
+    会被系统按主屏缩放「虚拟化」，结果就是标题栏裁不干净、窗口被摆到屏幕外。
+    另外 SetProcessDPIAware 必须在进程创建任何窗口之前调用，延后调用会静默失败，
+    所以这里在模块导入时就做，且只做一次。
+
+    返回实际生效的级别：v2 / per-monitor / system / none（供自检与日志读取）。
+    """
+    if os.name != "nt":
+        return "none"
+    # PER_MONITOR_AWARE_V2 = -4（Win10 1703+）
+    try:
+        fn = ctypes.windll.user32.SetProcessDpiAwarenessContext
+        fn.argtypes = [ctypes.c_void_p]
+        fn.restype = wintypes.BOOL
+        if fn(ctypes.c_void_p(-4)):
+            return "v2"
+    except Exception:
+        pass
+    try:
+        # shcore.SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE = 2)
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return "per-monitor"
+    except Exception:
+        pass
+    try:
+        return "system" if ctypes.windll.user32.SetProcessDPIAware() else "none"
+    except Exception:
+        return "none"
+
+
+DPI_MODE = _setup_dpi()
+
 # 收起态胶囊尺寸（物理像素）。收起/展开只是同一个窗口改尺寸，永远只有一个窗口。
 # 高度含被裁掉的标题栏 CHROME_H；可见胶囊 = 92-32 = 60px，展开按钮完整可点。
 COLLAPSED_W, COLLAPSED_H = 260, 92
@@ -195,8 +233,8 @@ class OverlayWindow:
 
     @staticmethod
     def screen_size():
+        """主屏幕物理像素尺寸。DPI 感知已在模块导入时设好（见 _setup_dpi）。"""
         try:
-            ctypes.windll.user32.SetProcessDPIAware()
             return (
                 int(ctypes.windll.user32.GetSystemMetrics(0)),
                 int(ctypes.windll.user32.GetSystemMetrics(1)),
@@ -234,19 +272,53 @@ class OverlayWindow:
                 return hwnd
         return None
 
+    def target_monitor(self):
+        """浮窗该落在哪块屏幕上：优先跟着游戏窗口，否则主屏。
+
+        旧代码只按主屏算位置。游戏开在副屏时，浮窗会被摆在主屏上——人眼盯着
+        副屏看游戏，自然觉得「浮窗没了」。多屏 + Win10 缩放不一致时尤其明显。
+        返回 (left, top, right, bottom) 物理像素矩形；拿不到就返回 None。
+        """
+        game = self.game_hwnd
+        if not game or not _USER32.IsWindow(game):
+            game = self._find_game_hwnd()
+        if game:
+            try:
+                _USER32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+                _USER32.MonitorFromWindow.restype = wintypes.HANDLE
+                _USER32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+                _USER32.GetMonitorInfoW.restype = wintypes.BOOL
+                hmon = _USER32.MonitorFromWindow(game, 2)  # MONITOR_DEFAULTTONEAREST
+                if hmon:
+                    buf = ctypes.create_string_buffer(40)  # MONITORINFO：cbSize + rcMonitor + rcWork + dwFlags
+                    ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD))[0] = 40
+                    if _USER32.GetMonitorInfoW(hmon, buf):
+                        vals = ctypes.cast(buf, ctypes.POINTER(wintypes.LONG))
+                        # rcMonitor 紧跟 cbSize(4 字节)，按 4 字节对齐即下标 1..4
+                        return (vals[1], vals[2], vals[3], vals[4])
+            except Exception:
+                pass
+        return None
+
     def xy_for(self, position):
-        sw, sh = self.screen_size()
+        mon = self.target_monitor()
+        if mon:
+            ml, mt, mr, mb = mon
+        else:
+            ml, mt = 0, 0
+            mr, mb = self.screen_size()
+        sw, sh = mr - ml, mb - mt
         margin = 16
         w = min(self.width, sw - 40)
         h = min(self.height, sh - 40)
         if position == "left":
-            x = margin
+            x = ml + margin
         elif position == "center":
-            x = (sw - w) // 2
+            x = ml + (sw - w) // 2
         else:
-            x = sw - w - margin
+            x = mr - w - margin
         # 上移标题栏高度：被裁掉的标题栏不占屏幕，网页内容正好落在 margin 处
-        return int(x), int(margin - self.chrome_h), int(w), int(h)
+        return int(x), int(mt + margin - self.chrome_h), int(w), int(h)
 
     def measure_chrome(self):
         """动态量出窗口顶部的非客户区高度（浏览器标题栏 + 边框）。
@@ -464,14 +536,36 @@ class OverlayWindow:
         )
 
     def _find_game_hwnd(self):
-        """找全屏的 League of Legends 游戏窗口（RiotWindowClass）。"""
-        sw, sh = self.screen_size()
+        """找全屏的 League of Legends 游戏窗口（RiotWindowClass）。
+
+        「全屏」按窗口自身所在显示器判断，而不是主屏：游戏开在副屏时，拿主屏尺寸
+        去比会漏判，导致 attach_to_game / keep_on_top 整条置顶链路失效。
+        """
         found = []
         for hwnd, _pid, title, (l, t, r, b) in _visible_windows():
             cls = ctypes.create_unicode_buffer(128)
             _USER32.GetClassNameW(hwnd, cls, 128)
-            full = (r - l) >= sw * 0.9 and (b - t) >= sh * 0.9
-            if full and (cls.value == "RiotWindowClass" or "League of Legends" in title):
+            if not (cls.value == "RiotWindowClass" or "League of Legends" in title):
+                continue
+            full = False
+            try:
+                _USER32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+                _USER32.MonitorFromWindow.restype = wintypes.HANDLE
+                _USER32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+                _USER32.GetMonitorInfoW.restype = wintypes.BOOL
+                hmon = _USER32.MonitorFromWindow(hwnd, 2)
+                if hmon:
+                    buf = ctypes.create_string_buffer(40)
+                    ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD))[0] = 40
+                    if _USER32.GetMonitorInfoW(hmon, buf):
+                        v = ctypes.cast(buf, ctypes.POINTER(wintypes.LONG))
+                        mw, mh = v[3] - v[1], v[4] - v[2]
+                        if mw > 0 and mh > 0:
+                            full = (r - l) >= mw * 0.9 and (b - t) >= mh * 0.9
+            except Exception:
+                sw, sh = self.screen_size()
+                full = (r - l) >= sw * 0.9 and (b - t) >= sh * 0.9
+            if full:
                 found.append(hwnd)
         return found[0] if found else None
 

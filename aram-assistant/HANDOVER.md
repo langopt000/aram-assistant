@@ -518,6 +518,20 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 - `selfcheck.py` 扩到 11 项，新增**浮窗标题栏**检查：读窗口区域（`GetWindowRgn` 类型 + `GetRgnBox` 裁了多少）与真实非客户区高度 —— 区域生效且裁够 = 正常；裁少了 / 区域没生效 / 已去样式 分别给不同提示。本机实测「已裁掉（裁 32px）」。
 - 注意：`window.py` 的改动对**正在运行的服务无效**，需要退出助手再启动才加载；朋友那边是新装，直接生效。
 
+**2026-12-06 第十六轮·续三（朋友机器是 Win10 → DPI 感知 + 多屏跟随）**
+- 线索：朋友系统是 **Win10**（本机是 Win11 26300 + 125% 缩放），怀疑与「标题栏露着 / 进游戏就没」相关。
+- 排查出三处**与环境强相关**的隐患（都不是 Win10 专属，但 Win10 + 缩放 / 多屏组合下才会暴露）：
+  1. **DPI 感知级别太低**：旧代码只在 `screen_size()` 里调 `SetProcessDPIAware()`（系统 DPI 感知，只认主屏缩放），且**延后调用会静默失败**（必须在进程创建任何窗口前调用）。Chromium `--app` 窗口是 Per-Monitor 感知的，量到的窗口矩形与裁剪区域会被系统按主屏缩放虚拟化 → 标题栏裁不干净、窗口摆错位。
+     → 新增模块级 `_setup_dpi()`，导入时一次性设 `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`，逐级降级到 `shcore.SetProcessDpiAwareness(2)` / `SetProcessDPIAware()`，结果存 `window.DPI_MODE`（v2 / per-monitor / system / none）。`screen_size()` 不再重复调用。
+  2. **浮窗只按主屏摆位**：`xy_for()` 用主屏尺寸算坐标，游戏开在副屏时浮窗被摆在主屏 → 人眼看副屏就觉得「浮窗没了」。
+     → 新增 `target_monitor()`（`MonitorFromWindow` + `GetMonitorInfoW`，优先游戏窗口所在屏，否则主屏），`xy_for()` 改为按该显示器矩形计算。
+  3. **全屏判定只比主屏**：`_find_game_hwnd()` 拿主屏尺寸判断「是否全屏」，副屏上的游戏会漏判 → `attach_to_game()` / `keep_on_top()` 整条置顶链路失效。
+     → 改为按窗口自身所在显示器的尺寸判定（拿不到才回退主屏）。
+- `selfcheck.py` 扩到 12 项，新增**系统环境**（系统版本 / 缩放比例 / 显示器数量 / 虚拟桌面范围 / DPI 感知级别）；「浮窗位置」在多屏时改按虚拟桌面范围判断，避免把副屏上的浮窗误报成「跑到屏幕外」。
+- 踩坑：`platform.release()` **不可用** —— Python 3.11 对 Win11 也返回 `"10"`（读 `RtlGetVersion`，Win11 内部版本号仍以 10.0 开头），会把本机误报成 Win10、直接误导排查。改按官方口径判定：**build ≥ 22000 → Windows 11**，≥ 10240 → Windows 10。
+- 本机验证（单屏，零回归）：`DPI_MODE = v2`；`target_monitor()` = `(0,0,2560,1440)`；`xy_for('right')` = `(2144,-16,400,820)` 与旧代码一致；`effective_chrome()` 仍为 32；体检 12 项全绿、正确报「Windows 11（内部版本 26300）· 缩放 125% · 1 个显示器」。
+- 发行包重建：51 文件 / 10.81 MB / testzip OK；全新目录解压回测（语法校验、DPI v2、显示器跟随、`probe_env()`）通过。
+
 
 ---
 
