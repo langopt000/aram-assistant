@@ -102,6 +102,7 @@ ARAMKit 公开 JSON (data.aramkit.cn)
 | `window.py` | 浮窗创建/摆位/折叠/置顶/透明度/点击穿透 |
 | `watcher.py` | 常驻守护、单实例锁(8766)、服务保活、日志 |
 | `show_overlay.py/.bat` | 一键唤起（服务 + 浮窗 + 守护），打印窗口矩形 |
+| `selfcheck.py` | 一键体检（只读）：服务/数据/浏览器/中文 OCR/客户端/浮窗/联网 7 项，每项不通过给「怎么办」，结尾提示截图回传；发行包里配 `体检.bat` |
 | `setup_autostart.py/.bat` | 安装开机自启并立即启动守护 |
 | `remove_autostart.py/.bat` | 移除启动项并停止守护 |
 | `autostart.vbs` / `autostart.cmd` | 登录时启动项模板 |
@@ -473,6 +474,24 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 - 发现的过程坑：模拟回退时第二次「直连」仍连到坏代理——urllib 的代理处理器原地改写请求对象。已改为每次尝试新建 `Request`（见第 10 节）。
 - 提交：核心代码与第十五轮前半（OCR 分块 + 提示口径）同在 `6194ff8`（由并行会话提交，共享工作区，本段代码当时已落盘、一并带上）；本段文档、`ocr.ps1` 注释措辞修正（把「引擎内部缩小超大图」从事实改为推测）与重建的发行 zip 在其后的提交。
 - 过程记录：本轮有两个会话在同一工作区并行处理同一问题，一度同时编辑 `app.py` / `ui/index.html`。因两边都用精确替换式编辑，改动得以共存，但这是运气不是保障。**同一工作区同时只让一个会话做写操作**；接手前先看 `git status` 与文件时间戳。
+
+**2026-12-06 第十六轮（发行包重整 + 一键体检）**
+- 需求：把助手发给别人安装，要求解压即用、可移植，并且**对方不用看日志、不用自己 debug**。
+- 可移植性排查（结论：核心代码不用改）：
+  - 全部模块用 `ROOT = Path(__file__).resolve().parent` 相对路径，无写死本机路径（`E:\`/`C:\Users` 零命中）；bat 全用 `%~dp0`。
+  - 纯标准库，无第三方依赖（`runtime/` 是官方 embeddable Python 3.11.9，`python311._pth` 追加 `..` 挂应用根）。
+  - 浮窗走系统自带 Edge/Chrome 的 `--app` 模式，不需要 WebView2 / Electron。
+  - 数据缓存键是 `sha1(path)`，与机器无关（换机器可直接命中预置缓存）。
+  - 别人机器上最可能的坑：Windows 中文 OCR 语言包没装 → 海克斯识别不到；8765 端口被占；首次联网下载较慢。
+- 新增 `selfcheck.py` + `体检.bat`（放进发行包）：全程只读，7 项检查——助手服务 / 数据 / 浮窗浏览器 / 中文 OCR 语言包 / 游戏客户端 / 浮窗 / 联网；每项不通过都带一行「怎么办」，结尾提示「把窗口整屏截图发给我」。复用现有 `/api/diagnose` + `/api/state`；服务没起来时仍能查浏览器、OCR、客户端和端口占用，并区分「没运行」与「端口被别的程序占」。OCR 探测用内联 PowerShell 读 `OcrEngine::AvailableRecognizerLanguages` 是否有 `zh*`（与 `ocr.ps1` 同一套 WinRT 加载方式，不落盘 .ps1）。
+- 坑：`subprocess.run(..., text=True)` 读 `tasklist` 输出是 GBK，UTF-8 解码抛 `UnicodeDecodeError`（且被 `except` 吞掉），客户端检测恒为「没启动」。已改为收 bytes + `_decode()` 依次试 utf-8 / cp936。**外部命令输出别默认 text=True**。
+- `使用说明.txt` 重写为「三步上手 + 出问题双击体检.bat、截图发我」，删掉原来指向「看具体报错」的指引，并明确「先解压出来，不要在压缩包里直接双击」。
+- 数据不入包：`data/cache` 已累积 524 MB / 1091 个文件（跨多版本），首次运行自动联网下载当前版本（约 100 多 MB）；体检会明确显示「还在下载中，等 3~5 分钟再体检」，不会让人去看日志。
+- 发行包：`dist/ARAM助手-免安装版.zip`，**51 文件 / 10.80 MB**，顶层 `ARAM助手/`，不含 `data/`、`__pycache__`、文档。
+- 验证：
+  - 全新解压目录（`E:\78zaoCoding\_pkgtest`，已删）用包内 `runtime\python.exe`：10 个模块语法校验通过；`engine`/`league`/`vision`/`window`/`datafeed` 导入通过；`datafeed.fetch_json('data/versions.json', force=True)` 联网取数成功（`latest=16.23`）、`data/cache` 自动创建。
+  - `selfcheck.py` 本机实跑两轮：客户端未启动 → 1 项待处理（exit 1，文案正确）；客户端运行 → 7 项全绿（exit 0）。
+  - zip `testzip()` OK；包内 `selfcheck.py`/`app.py`/`ui/index.html`/`ocr.ps1` 与源码 sha256 一致；`体检.bat` 与既有三个 bat 同构（UTF-8 无 BOM + LF + `chcp 65001`）。
 
 
 ---
