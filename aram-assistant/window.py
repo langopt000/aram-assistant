@@ -34,7 +34,15 @@ LWA_ALPHA = 0x00000002
 WM_CLOSE = 0x0010
 # 浏览器 app 窗口顶部自带一条标题栏（ globe/最小化/关闭 ）。用窗口区域把它裁掉、
 # 并把窗口上移同等高度，使网页内容落在预期边距处，视觉上就是纯插件式悬浮框。
+# CHROME_H 只是初始猜测值：不同浏览器版本、不同系统缩放下标题栏高度不一样，
+# 实际以 measure_chrome() 量出来的为准（写死 32 会让标题栏裁不干净或把网页内容裁掉）。
 CHROME_H = 32
+
+GWL_STYLE = -16
+SWP_FRAMECHANGED = 0x0020
+WS_CAPTION = 0x00C00000
+WS_SYSMENU = 0x00080000
+WS_THICKFRAME = 0x00040000
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
@@ -81,6 +89,14 @@ _GDI32 = ctypes.windll.gdi32 if os.name == "nt" else None
 if _GDI32 is not None:
     _GDI32.CreateRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     _GDI32.CreateRectRgn.restype = wintypes.HRGN
+    _GDI32.DeleteObject.argtypes = [ctypes.c_void_p]
+    _GDI32.DeleteObject.restype = wintypes.BOOL
+
+if _USER32 is not None:
+    _USER32.GetClientRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
+    _USER32.GetClientRect.restype = wintypes.BOOL
+    _USER32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.c_void_p]
+    _USER32.ClientToScreen.restype = wintypes.BOOL
 
 BROWSER_CANDIDATES = [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -105,6 +121,10 @@ def find_browser():
 class RECT(ctypes.Structure):
     _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
                 ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
 
 
 def _visible_windows():
@@ -170,6 +190,8 @@ class OverlayWindow:
         self.game_hwnd = None
         self._clip_size = None
         self._clip_at = 0.0
+        self.chrome_h = CHROME_H   # 标题栏实际高度，量出来后覆盖
+        self.clip_mode = ""        # region / style / none，供自检与日志读取
 
     @staticmethod
     def screen_size():
@@ -223,22 +245,76 @@ class OverlayWindow:
             x = (sw - w) // 2
         else:
             x = sw - w - margin
-        # 上移 CHROME_H：被裁掉的标题栏不占屏幕，网页内容正好落在 margin 处
-        return int(x), int(margin - CHROME_H), int(w), int(h)
+        # 上移标题栏高度：被裁掉的标题栏不占屏幕，网页内容正好落在 margin 处
+        return int(x), int(margin - self.chrome_h), int(w), int(h)
+
+    def measure_chrome(self):
+        """动态量出窗口顶部的非客户区高度（浏览器标题栏 + 边框）。
+
+        不能写死 32：不同浏览器版本、不同系统缩放下标题栏高度都不一样，
+        写死会导致标题栏裁不干净（朋友机器上就露着标题栏）或把网页内容裁掉。
+        做法：客户区左上角的屏幕坐标 - 窗口左上角的屏幕坐标。
+        """
+        if not self.hwnd or not _USER32.IsWindow(self.hwnd):
+            return CHROME_H
+        try:
+            wr = RECT()
+            _USER32.GetWindowRect(self.hwnd, ctypes.byref(wr))
+            pt = POINT(0, 0)
+            _USER32.ClientToScreen(self.hwnd, ctypes.byref(pt))
+            top = int(pt.y - wr.top)
+            return top if top >= 0 else CHROME_H
+        except Exception:
+            return CHROME_H
+
+    def effective_chrome(self):
+        """实际用于裁剪/上移的标题栏高度。
+
+        Win32 量到的非客户区顶部高度 > 0 就用它（真标题栏，不同浏览器版本/缩放下各不相同）；
+        量到 0 说明 Chromium 把标题栏画在客户区内（--app 窗口常见），沿用原来的 32px，
+        这样本机这种「一直正常」的情况行为完全不变。
+        """
+        m = self.measure_chrome()
+        return m if m > 0 else CHROME_H
 
     def clip_chrome(self):
-        """裁掉窗口顶部的浏览器标题栏，只保留网页内容区域。"""
+        """裁掉窗口顶部的浏览器标题栏，只保留网页内容区域。返回是否已处理。"""
         if not self.hwnd or not _USER32.IsWindow(self.hwnd) or _GDI32 is None:
-            return
+            return False
         r = RECT()
         _USER32.GetWindowRect(self.hwnd, ctypes.byref(r))
         w, h = r.right - r.left, r.bottom - r.top
-        if h <= CHROME_H:
-            return
-        hrgn = _GDI32.CreateRectRgn(0, CHROME_H, w, h)
-        _USER32.SetWindowRgn(self.hwnd, hrgn, True)  # 区域归系统所有，勿 DeleteObject
+        chrome = self.effective_chrome()
+        self.chrome_h = chrome
         self._clip_size = (w, h)
         self._clip_at = time.time()
+        if h <= chrome:
+            return False
+        hrgn = _GDI32.CreateRectRgn(0, chrome, w, h)
+        ok = _USER32.SetWindowRgn(self.hwnd, hrgn, True)  # 区域归系统所有，勿 DeleteObject
+        if ok:
+            self.clip_mode = "region"
+            return True
+        # 区域裁剪在这台机器/这个浏览器版本上没生效：退而求其次，去掉标题栏样式
+        try:
+            _GDI32.DeleteObject(hrgn)
+        except Exception:
+            pass
+        try:
+            style = _USER32.GetWindowLongW(self.hwnd, GWL_STYLE)
+            _USER32.SetWindowLongW(
+                self.hwnd, GWL_STYLE,
+                style & ~(WS_CAPTION | WS_SYSMENU | WS_THICKFRAME),
+            )
+            _USER32.SetWindowPos(
+                self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+            self.clip_mode = "style"
+            return True
+        except Exception:
+            self.clip_mode = "none"
+            return False
 
     def maintain_chrome(self):
         """尺寸变化或浏览器自行重排后补裁；节流避免高频重绘闪烁。"""
@@ -247,6 +323,12 @@ class OverlayWindow:
         r = RECT()
         _USER32.GetWindowRect(self.hwnd, ctypes.byref(r))
         size = (r.right - r.left, r.bottom - r.top)
+        chrome = self.effective_chrome()
+        if chrome != self.chrome_h:
+            # 标题栏高度变了（浏览器启动后重排 / 缩放生效）：上移量跟着变，重新摆位
+            self.chrome_h = chrome
+            self.place()
+            return
         if size != self._clip_size or time.time() - self._clip_at > 3:
             self.clip_chrome()
 
@@ -254,6 +336,7 @@ class OverlayWindow:
         """重新摆位。无边框游戏里默认靠右，避开中央的海克斯卡牌与 OCR 区域。"""
         if not self.hwnd:
             return
+        self.chrome_h = self.effective_chrome()
         position = position or self.position
         x, y, w, h = self.xy_for(position)
         self.position = position

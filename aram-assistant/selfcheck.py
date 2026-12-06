@@ -50,6 +50,10 @@ class _RECT(ctypes.Structure):
                 ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
 
 
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
 def probe_windows():
     """按 Z 序（最顶→最底）枚举窗口，找出游戏窗口和浮窗窗口。
 
@@ -60,6 +64,13 @@ def probe_windows():
         return {}
     try:
         user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.c_void_p]
+        user32.GetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN]
+        user32.GetWindowRgn.restype = ctypes.c_int
+        gdi32.CreateRectRgn.argtypes = [ctypes.c_int] * 4
+        gdi32.CreateRectRgn.restype = wintypes.HRGN
+        gdi32.GetRgnBox.argtypes = [wintypes.HRGN, ctypes.c_void_p]
         sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
         order = []
         hwnd = user32.GetTopWindow(0)
@@ -70,24 +81,24 @@ def probe_windows():
             hwnd = user32.GetWindow(hwnd, 2)  # GW_HWNDNEXT
 
         game = overlay = None
-        for idx, h in enumerate(order):
-            if not user32.IsWindowVisible(h):
+        for idx, hw in enumerate(order):
+            if not user32.IsWindowVisible(hw):
                 continue
             cls = ctypes.create_unicode_buffer(128)
-            user32.GetClassNameW(h, cls, 128)
+            user32.GetClassNameW(hw, cls, 128)
             title = ""
-            n = user32.GetWindowTextLengthW(h)
+            n = user32.GetWindowTextLengthW(hw)
             if n:
                 buf = ctypes.create_unicode_buffer(n + 1)
-                user32.GetWindowTextW(h, buf, n + 1)
+                user32.GetWindowTextW(hw, buf, n + 1)
                 title = buf.value
             is_game = cls.value == "RiotWindowClass" or "League of Legends" in title
             if not is_game and title not in OVERLAY_TITLES:
                 continue
             r = _RECT()
-            user32.GetWindowRect(h, ctypes.byref(r))
-            style = user32.GetWindowLongW(h, -16)      # GWL_STYLE
-            ex = user32.GetWindowLongW(h, -20)         # GWL_EXSTYLE
+            user32.GetWindowRect(hw, ctypes.byref(r))
+            style = user32.GetWindowLongW(hw, -16)      # GWL_STYLE
+            ex = user32.GetWindowLongW(hw, -20)         # GWL_EXSTYLE
             w, h = r.right - r.left, r.bottom - r.top
             info = {
                 "idx": idx,
@@ -96,6 +107,21 @@ def probe_windows():
                 "caption": bool(style & WS_CAPTION),
                 "noredir": bool(ex & WS_EX_NOREDIRECTIONBITMAP),
             }
+            # 标题栏裁剪情况：区域是否生效、裁了多少、真实非客户区多高
+            try:
+                pt = _POINT(0, 0)
+                user32.ClientToScreen(hw, ctypes.byref(pt))
+                info["nc_top"] = max(0, int(pt.y - r.top))
+                hrgn = gdi32.CreateRectRgn(0, 0, 0, 0)
+                ret = user32.GetWindowRgn(hw, hrgn)
+                box = _RECT()
+                gdi32.GetRgnBox(hrgn, ctypes.byref(box))
+                info["region"] = int(ret)
+                info["region_top"] = int(box.top) if ret in (2, 3) else 0
+            except Exception:
+                info["nc_top"] = 0
+                info["region"] = 0
+                info["region_top"] = 0
             # 与 window.py 的 find_existing 同口径：标题精确匹配 + 尺寸约束，
             # 免得把用户自己开的控制台标签页（标题带「 - Edge」后缀）误认成浮窗
             if is_game and game is None:
@@ -305,6 +331,26 @@ def main():
              "先双击「退出助手.bat」再双击「启动助手.bat」重启一次；"
              "仍不行就把这个窗口截图发我")
         problems.append("浮窗层级")
+
+    # 浮窗标题栏是否裁掉（朋友机器上「能看到浏览器标题」就是这里出问题）
+    if not ov:
+        line("-", "浮窗标题栏", "（没找到浮窗窗口，先跳过）")
+    else:
+        reg, top, nc = ov.get("region", 0), ov.get("region_top", 0), ov.get("nc_top", 0)
+        if reg in (2, 3) and top > 0:
+            if nc > top:
+                line(BAD_MARK, "浮窗标题栏",
+                     "裁少了：标题栏实际 %dpx，只裁了 %dpx" % (nc, top),
+                     "双击「退出助手.bat」再双击「启动助手.bat」重启，新版会按实际高度重裁")
+                problems.append("标题栏")
+            else:
+                line(OK_MARK, "浮窗标题栏", "已裁掉（裁 %dpx）" % top)
+        elif not ov.get("caption"):
+            line(OK_MARK, "浮窗标题栏", "已去掉标题栏样式")
+        else:
+            line(BAD_MARK, "浮窗标题栏", "标题栏没裁掉（窗口区域没生效）",
+                 "双击「退出助手.bat」再双击「启动助手.bat」重启；仍不行把这个窗口截图发我")
+            problems.append("标题栏")
 
     # 浮窗位置是否在屏幕内（多屏 / 分辨率不同会把浮窗摆到屏幕外，看着就像「没了」）
     bounds = state.get("overlayBounds") if online else None

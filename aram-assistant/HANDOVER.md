@@ -506,6 +506,18 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 - `使用说明.txt` 的「常见情况」置顶加了独占全屏条目（Esc → 设置 → 视频 → 窗口模式 → 无边框/窗口化，并提示可用体检确认）。
 - 发行包已重建（51 文件 / 10.80 MB / testzip OK），全新目录解压回测通过。
 
+**2026-12-06 第十六轮·续二（朋友机器上「浮窗露出浏览器标题栏」）**
+- 现象补充：朋友那边浮窗**能看到浏览器标题栏**，本机是隐藏的；游戏是无边框（排除独占全屏）。
+- 根因：`window.py` 把标题栏高度**硬编码成 `CHROME_H = 32`** 去裁（`CreateRectRgn(0, 32, w, h)`）并上移 32px。不同浏览器版本 / 系统缩放下标题栏高度不同，写死就会裁不干净或裁错位。
+- 修复（`window.py`）：
+  1. 新增 `measure_chrome()`：`ClientToScreen(客户区原点) - GetWindowRect().top` 动态量出顶部非客户区高度。
+  2. 新增 `effective_chrome()`：**量到 >0 用量得值；量到 0 沿用 32**。这个分支是必须的 —— 本机实测 Chromium `--app` 窗口有 `WS_CAPTION` 但顶部非客户区为 **0**（标题栏画在客户区内），直接用量得值会导致本机不再裁剪、行为回归。
+  3. `clip_chrome()` 用 `effective_chrome()`；**区域裁剪失败时兜底去掉 `WS_CAPTION|WS_SYSMENU|WS_THICKFRAME` 样式**（+ `SWP_FRAMECHANGED`），并记录 `clip_mode`（region / style / none）。
+  4. `maintain_chrome()` 在标题栏高度变化时 `place()` 重新摆位（上移量变了）；`place()` 摆位前先量一次。
+- 本机验证：`measure_chrome()` = 0 → `effective_chrome()` = 32，**行为与旧代码完全一致**；窗口区域仍是 `(0,32)-(260,92)`，标题栏隐藏不变。语法校验通过。
+- `selfcheck.py` 扩到 11 项，新增**浮窗标题栏**检查：读窗口区域（`GetWindowRgn` 类型 + `GetRgnBox` 裁了多少）与真实非客户区高度 —— 区域生效且裁够 = 正常；裁少了 / 区域没生效 / 已去样式 分别给不同提示。本机实测「已裁掉（裁 32px）」。
+- 注意：`window.py` 的改动对**正在运行的服务无效**，需要退出助手再启动才加载；朋友那边是新装，直接生效。
+
 
 ---
 
