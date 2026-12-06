@@ -2,12 +2,15 @@
 """一键体检：把「能不能用」讲成人话，不用看日志、不用自己 debug。
 
 双击「体检.bat」即可。全程只读：不改配置、不启动服务、不碰游戏。
-检查项：助手服务 / 数据 / 浮窗浏览器 / 中文 OCR 语言包 / 英雄联盟客户端 / 浮窗 / 联网。
+检查项：助手服务 / 数据 / 浮窗浏览器 / 中文 OCR 语言包 / 英雄联盟客户端 /
+        游戏显示模式 / 浮窗 / 浮窗层级 / 联网。
 每项不通过都会附一行「怎么办」；结尾提示把窗口截图发回去。
 
 只依赖标准库，也不 import 项目模块（入口脚本带副作用，import 不得）。
 """
 
+import ctypes
+import ctypes.wintypes as wintypes
 import json
 import os
 import shutil
@@ -35,9 +38,73 @@ BROWSERS = [
 OK_MARK = "√"
 BAD_MARK = "×"
 
-# 每项：(标题, 是否关键, 通过文案)
-# 关键项不通过才算「需要处理」；浮窗/联网属于提示项。
-ITEMS = []
+# 浮窗页面标题（与 window.py 的 PAGE_TITLES 保持一致），用来在 Z 序里认出浮窗窗口
+OVERLAY_TITLES = ("ARAM 助手浮窗", "ARAM 海克斯大乱斗实时助手")
+
+WS_CAPTION = 0x00C00000
+WS_EX_NOREDIRECTIONBITMAP = 0x00200000
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+
+def probe_windows():
+    """按 Z 序（最顶→最底）枚举窗口，找出游戏窗口和浮窗窗口。
+
+    返回 {"game": {...}, "overlay": {...}, "screen": (w, h)}；拿不到就返回 {}。
+    游戏窗口 / 浮窗窗口各自的 idx 越小说明越靠上层。
+    """
+    if os.name != "nt":
+        return {}
+    try:
+        user32 = ctypes.windll.user32
+        sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+        order = []
+        hwnd = user32.GetTopWindow(0)
+        guard = 0
+        while hwnd and guard < 3000:
+            guard += 1
+            order.append(hwnd)
+            hwnd = user32.GetWindow(hwnd, 2)  # GW_HWNDNEXT
+
+        game = overlay = None
+        for idx, h in enumerate(order):
+            if not user32.IsWindowVisible(h):
+                continue
+            cls = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(h, cls, 128)
+            title = ""
+            n = user32.GetWindowTextLengthW(h)
+            if n:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(h, buf, n + 1)
+                title = buf.value
+            is_game = cls.value == "RiotWindowClass" or "League of Legends" in title
+            if not is_game and title not in OVERLAY_TITLES:
+                continue
+            r = _RECT()
+            user32.GetWindowRect(h, ctypes.byref(r))
+            style = user32.GetWindowLongW(h, -16)      # GWL_STYLE
+            ex = user32.GetWindowLongW(h, -20)         # GWL_EXSTYLE
+            w, h = r.right - r.left, r.bottom - r.top
+            info = {
+                "idx": idx,
+                "title": title,
+                "full": w >= sw * 0.9 and h >= sh * 0.9,
+                "caption": bool(style & WS_CAPTION),
+                "noredir": bool(ex & WS_EX_NOREDIRECTIONBITMAP),
+            }
+            # 与 window.py 的 find_existing 同口径：标题精确匹配 + 尺寸约束，
+            # 免得把用户自己开的控制台标签页（标题带「 - Edge」后缀）误认成浮窗
+            if is_game and game is None:
+                game = info
+            elif title in OVERLAY_TITLES and 180 <= w <= 560 and h >= 24 and overlay is None:
+                overlay = info
+        return {"game": game, "overlay": overlay, "screen": (sw, sh)}
+    except Exception:
+        return {}
 
 
 def api(path, timeout=5):
@@ -201,7 +268,62 @@ def main():
              "先打开并登录英雄联盟，再重新体检")
         problems.append("客户端")
 
-    # ⑥ 浮窗
+    # ⑥ 游戏显示模式 + 浮窗层级（诊断「桌面上有、一进游戏就没」的关键两项）
+    win = probe_windows()
+    game = win.get("game")
+    ov = win.get("overlay")
+
+    if not game:
+        line("-", "游戏显示模式", "没检测到游戏窗口（进到对局里再体检一次）")
+    elif not game["full"]:
+        line(OK_MARK, "游戏显示模式", "窗口化（浮窗可以盖在上面）")
+    elif game["caption"]:
+        line(OK_MARK, "游戏显示模式", "窗口化（拉满全屏，浮窗可以盖在上面）")
+    elif game["noredir"]:
+        line(BAD_MARK, "游戏显示模式", "疑似独占全屏，浮窗必然被盖住",
+             "游戏里按 Esc → 设置 → 视频 → 窗口模式，改成「无边框窗口」或「窗口化」，再重进对局")
+        problems.append("游戏全屏模式")
+    else:
+        line(OK_MARK, "游戏显示模式", "无边框窗口（浮窗可以盖在上面）")
+
+    if not game:
+        line("-", "浮窗层级", "（没检测到游戏窗口，先跳过）")
+    elif not ov:
+        line(BAD_MARK, "浮窗层级", "没找到浮窗窗口",
+             "浮窗没开或被关掉了：双击一次「启动助手.bat」")
+        problems.append("浮窗层级")
+    elif ov["idx"] < game["idx"]:
+        if game["noredir"]:
+            line(BAD_MARK, "浮窗层级", "浮窗已置顶，但游戏是独占全屏，所以看不见",
+                 "同上：把游戏窗口模式改成「无边框窗口」或「窗口化」")
+        else:
+            line(OK_MARK, "浮窗层级", "浮窗在游戏之上（置顶已生效）")
+            if game["full"] and not game["caption"]:
+                print("      （若进游戏后仍看不到浮窗：把游戏窗口模式改成「无边框窗口」或「窗口化」即可）")
+    else:
+        line(BAD_MARK, "浮窗层级", "浮窗被游戏压在下面，置顶没生效",
+             "先双击「退出助手.bat」再双击「启动助手.bat」重启一次；"
+             "仍不行就把这个窗口截图发我")
+        problems.append("浮窗层级")
+
+    # 浮窗位置是否在屏幕内（多屏 / 分辨率不同会把浮窗摆到屏幕外，看着就像「没了」）
+    bounds = state.get("overlayBounds") if online else None
+    scr = win.get("screen")
+    if not bounds or not scr:
+        line("-", "浮窗位置", "（没有浮窗矩形，先跳过）")
+    else:
+        l, t, r, b = (list(bounds) + [0, 0, 0, 0])[:4]
+        sw, sh = scr
+        if l >= -50 and t >= -50 and r <= sw + 50 and b <= sh + 50:
+            line(OK_MARK, "浮窗位置", "在屏幕内 (%d,%d)-(%d,%d)" % (l, t, r, b))
+        else:
+            line(BAD_MARK, "浮窗位置",
+                 "跑到屏幕外了 (%d,%d)-(%d,%d)，屏幕 %dx%d" % (l, t, r, b, sw, sh),
+                 "浏览器打开 http://127.0.0.1:8765/ 把浮窗位置改一下；"
+                 "或双击「退出助手.bat」后重新启动")
+            problems.append("浮窗位置")
+
+    # ⑦ 浮窗
     if not online:
         line("-", "浮窗", "（服务没起来，先跳过）")
     elif state.get("overlayBounds"):
@@ -215,7 +337,7 @@ def main():
         else:
             line("-", "浮窗", "未打开（现在是大厅/不在对局，进选人后会自动弹）")
 
-    # ⑦ 联网（取自检接口里的网络项，只讲人话）
+    # ⑧ 联网（取自检接口里的网络项，只讲人话）
     if online:
         net = None
         for c in (diag.get("checks") or []):

@@ -493,6 +493,19 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
   - `selfcheck.py` 本机实跑两轮：客户端未启动 → 1 项待处理（exit 1，文案正确）；客户端运行 → 7 项全绿（exit 0）。
   - zip `testzip()` OK；包内 `selfcheck.py`/`app.py`/`ui/index.html`/`ocr.ps1` 与源码 sha256 一致；`体检.bat` 与既有三个 bat 同构（UTF-8 无 BOM + LF + `chcp 65001`）。
 
+**2026-12-06 第十六轮·续（别人机器上「浮窗不置顶、进游戏就没」）**
+- 现象：发行包发到朋友电脑，浮窗在大厅能看到，一进游戏就消失。
+- 先排除版本因素：全量比对包与 `dist/ARAM助手/` 暂存目录（51/51）与项目根源码（12/12）**零差异**，源码最后修改时间均早于打包时间 → 包是最新的，问题在运行环境。
+- 读代码确认置顶链路本身是完整的：`topmost_loop` 每 0.3s 调 `keep_on_top()`；`keep_on_top` 做 `HWND_TOPMOST` + `BringWindowToTop` + `attach_to_game()`（设 `GWLP_HWNDPARENT` 成为游戏 owned window）+ 把游戏自身的 TOPMOST 降回 NOTOPMOST + 句柄失效时按标题收养。**这套组合仍被盖住，只有系统级原因：游戏处于独占全屏（Exclusive Fullscreen），DWM 不合成其他表面，任何置顶窗口都显示不出来。**
+- `selfcheck.py` 新增三项（现共 10 项），让对方跑一次就能自证，不用看日志：
+  1. **游戏显示模式**：`probe_windows()` 按 Z 序枚举（`GetTopWindow` + `GW_HWNDNEXT`），取游戏窗口的 `GWL_STYLE`/`GWL_EXSTYLE`/矩形 —— 满屏且有 `WS_CAPTION` → 窗口化；满屏无标题栏且带 `WS_EX_NOREDIRECTIONBITMAP` → **疑似独占全屏**（提示改「无边框窗口」）；否则无边框。
+  2. **浮窗层级**：比 Z 序 idx，浮窗在游戏之上 = 置顶已生效（仍看不见就指向独占全屏）；在游戏之下 = 置顶失效；找不到浮窗窗口 = 窗口没开或被关。浮窗识别与 `window.py:find_existing` 同口径（标题精确匹配 `PAGE_TITLES` + 宽 180~560 / 高 ≥24），避免把用户自己开的控制台标签页（标题带「 - Edge」后缀）误认成浮窗。
+  3. **浮窗位置**：用 `/api/state.overlayBounds` 对比屏幕尺寸，越界（±50 容差）即判「跑到屏幕外」——多屏或分辨率不同也会表现为「没了」。
+- 本机对照：游戏窗口 `full=True / caption=False / noredir=False` → 无边框；浮窗 idx=25 < 游戏 idx=165 → 置顶生效，10 项全绿。**本机一直是无边框，所以从没遇到这个现象。**
+- 注意：`WS_EX_NOREDIRECTIONBITMAP` 只是启发式判据，Win10/11「全屏优化」下的独占全屏可能不带该标志，会被判成无边框；所以浮窗已在游戏之上时还会补一句软提示「若进游戏仍看不到，把窗口模式改成无边框/窗口化」。
+- `使用说明.txt` 的「常见情况」置顶加了独占全屏条目（Esc → 设置 → 视频 → 窗口模式 → 无边框/窗口化，并提示可用体检确认）。
+- 发行包已重建（51 文件 / 10.80 MB / testzip OK），全新目录解压回测通过。
+
 
 ---
 
