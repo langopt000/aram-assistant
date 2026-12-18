@@ -25,6 +25,8 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+import portguard  # noqa: E402
+
 PORT = 8765
 LOCK_PORT = 8766
 CLIENT_PROC = "LeagueClientUx.exe"
@@ -71,9 +73,13 @@ def client_running():
 
 
 def server_running():
+    """端口上跑的是不是**我们自己的**助手（靠 /api/health 的身份标记判定）。
+
+    只看"端口有人应答"会把别人随手起的 http.server 误判成助手，
+    于是守护既不重启、也不报错 —— 浮窗里显示别人的页面（2026-12-18 踩过）。
+    """
     try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/api/health" % PORT, timeout=1.5) as r:
-            return r.status == 200
+        return portguard.probe(PORT, timeout=1.5) == portguard.SELF
     except Exception:
         return False
 
@@ -124,6 +130,7 @@ def main():
     was_client = None
     client_gone_at = 0
     server_ready_at = 0
+    foreign_warned = False
 
     while True:
         try:
@@ -149,14 +156,25 @@ def main():
 
             if online:
                 client_gone_at = 0
-                if not server_running() and not STOP_FLAG.exists():
-                    if proc is None or proc.poll() is not None:
-                        log("正在自动启动 ARAM 助手 ...")
-                        proc = start_server()
-                        server_ready_at = time.time()
-                        # 等数据就绪后，进入选人/对局时由 app.py 自动弹浮窗
+                kind = portguard.probe(PORT)
+                if kind == portguard.FOREIGN:
+                    # 端口被别的程序占着：app.py 现在会独占失败并退出，
+                    # 守护不要每 5 秒重试刷进程，只提示一次，等占用方释放
+                    if not foreign_warned:
+                        log("端口 %d 被其他程序占用（不是助手自己），暂停自动启动；"
+                            "请关掉占用方（常见是别的工具起的 http.server %d）" % (PORT, PORT))
+                        foreign_warned = True
+                    proc = None
                 else:
-                    server_ready_at = server_ready_at or time.time()
+                    foreign_warned = False
+                    if kind != portguard.SELF and not STOP_FLAG.exists():
+                        if proc is None or proc.poll() is not None:
+                            log("正在自动启动 ARAM 助手 ...")
+                            proc = start_server()
+                            server_ready_at = time.time()
+                            # 等数据就绪后，进入选人/对局时由 app.py 自动弹浮窗
+                    else:
+                        server_ready_at = server_ready_at or time.time()
             else:
                 # 客户端长时间不在：释放它自己拉起的服务
                 if (

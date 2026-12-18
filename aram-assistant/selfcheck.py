@@ -28,6 +28,9 @@ except Exception:
 URL = "http://127.0.0.1:8765"
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import portguard  # noqa: E402
+
 BROWSERS = [
     (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "Microsoft Edge"),
     (r"C:\Program Files\Microsoft\Edge\Application\msedge.exe", "Microsoft Edge"),
@@ -310,17 +313,20 @@ def main():
             print("      （虚拟桌面范围 (%d,%d) 起 %dx%d）" % (virt[0], virt[1], virt[2], virt[3]))
 
     # ① 助手服务
+    # 用 portguard 区分"自己的服务 / 别人的程序 / 没在跑"：
+    # 以前只判断端口能不能 bind，别的工具占了 8765 时会误报"助手正在运行"。
     try:
-        api("/api/health", timeout=3)
-        online = True
+        kind = portguard.probe(8765, timeout=3)
     except Exception:
-        online = False
+        kind = portguard.FREE
+    online = kind == portguard.SELF
 
     if online:
         line(OK_MARK, "助手服务", "正在运行")
-    elif port_busy(8765):
+    elif kind == portguard.FOREIGN:
         line(BAD_MARK, "助手服务", "8765 端口被别的程序占着，助手起不来",
-             "关掉占端口的软件（常见是另一个助手实例），再双击「启动助手.bat」")
+             "关掉占端口的软件（常见是别的工具起的 python -m http.server 8765），"
+             "再双击「启动助手.bat」")
         problems.append("服务")
     else:
         line(BAD_MARK, "助手服务", "没在运行",

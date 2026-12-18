@@ -29,6 +29,7 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 import datafeed
+import portguard  # noqa: E402
 from datafeed import AramData  # noqa: E402
 from engine import Engine  # noqa: E402
 from league import LeagueClient  # noqa: E402
@@ -1885,7 +1886,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, {"ok": True, "results": []})
                 return self._send(200, {"ok": True, "results": ASSISTANT.engine.search(q, kind)})
             if path == "/api/health":
-                return self._send(200, {"ok": True})
+                # app 字段是端口归属标记：别的程序占了 8765 时，
+                # portguard.probe() 靠它区分「自己人」和「外来户」
+                return self._send(200, {"ok": True, "app": portguard.APP_ID})
             if path == "/api/diagnose":
                 return self._send(200, ASSISTANT.diagnose())
             if path == "/api/icon":
@@ -1930,18 +1933,63 @@ def _shutdown_server():
         SERVER.shutdown()
 
 
+def _port_conflict_report(kind):
+    """端口被占时把原因落到日志 + 控制台。
+
+    服务常由 pythonw 无窗口拉起，stdout 已被重定向到 devnull，
+    所以必须写文件，否则冲突会完全静默（这正是今天排查半天的主因）。
+    """
+    who = "其他程序" if kind == portguard.FOREIGN else "另一个助手实例"
+    msg = (
+        "端口 %d 已被%s占用，助手无法启动。\n"
+        "占用方不是 ARAM 助手（常见元凶：别的工具起的 `python -m http.server %d`）。\n"
+        "处理：关掉那个程序（或在任务管理器结束它），再重新双击「启动助手.bat」。\n"
+    ) % (PORT, who, PORT)
+    print(msg)
+    try:
+        log = ROOT / "data" / "port_conflict.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as f:
+            f.write("%s  %s\n" % (
+                time.strftime("%Y-%m-%d %H:%M:%S"), msg.replace("\n", " ")))
+    except Exception:
+        pass
+
+
+def _open_existing_console(url):
+    print("助手已在运行，直接打开控制台：%s" % url)
+    if not os.environ.get("ARAM_NO_BROWSER"):
+        webbrowser.open(url)
+    return 0
+
+
 def main():
     global SERVER
     os.chdir(ROOT)
     url = "http://127.0.0.1:%d/" % PORT
+
+    # 先探测端口归属：自己的另一个实例 -> 直接开控制台；
+    # 别人的程序 -> 明确报错退出，绝不静默共存（共存时请求会被对方接走）
+    kind = portguard.probe(PORT)
+    if kind == portguard.SELF:
+        return _open_existing_console(url)
+    if kind == portguard.FOREIGN:
+        _port_conflict_report(portguard.FOREIGN)
+        return 3
+
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    except OSError:
-        # 守护已经把服务拉起来了：不要抢端口，直接打开已有控制台即可
-        print("助手已在运行，直接打开控制台：%s" % url)
-        if not os.environ.get("ARAM_NO_BROWSER"):
-            webbrowser.open(url)
-        return
+        server = portguard.make_server(PORT, Handler)
+    except portguard.PortBusy as exc:
+        if exc.kind == portguard.SELF:
+            return _open_existing_console(url)
+        _port_conflict_report(exc.kind)
+        return 3
+    except OSError as exc:
+        kind = portguard.probe(PORT)
+        if kind == portguard.SELF:
+            return _open_existing_console(url)
+        print("启动本地服务失败：%s" % exc)
+        return 1
     SERVER = server
     threading.Thread(target=ASSISTANT.poll_loop, daemon=True).start()
     threading.Thread(target=ASSISTANT.ocr_loop, daemon=True).start()
@@ -1963,4 +2011,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main() or 0)

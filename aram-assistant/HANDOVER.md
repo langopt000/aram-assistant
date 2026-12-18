@@ -100,6 +100,7 @@ ARAMKit 公开 JSON (data.aramkit.cn)
 | `vision.py` | GDI 抓屏、PNG 编码、Windows OCR（含行级字高/坐标）、`match_augments` 模糊匹配、判卡前置过滤（`split_offer_lines` 字高门槛 + `is_chat_line` 聊天行）、聊天选取广播解析（`parse_chat_picks`，按召唤师名/英雄名归属本人并排除他人名字） |
 | `ocr.ps1` | PowerShell WinRT OCR（优先中文识别器）；默认放大 3 倍后按上限切块分别识别再合并（`Invoke-Ocr`）；`-Server` 常驻模式：stdin 逐行请求、单行 JSON 响应，WinRT 只加载一次 |
 | `window.py` | 浮窗创建/摆位/折叠/置顶/透明度/点击穿透 |
+| `portguard.py` | 端口归属探测（`probe`：free / self / foreign，靠 `/api/health` 的 `app` 身份标记判定）+ 独占绑定（`ExclusiveHTTPServer`，Windows 上 `SO_EXCLUSIVEADDRUSE`）；`make_server()` 被占时抛 `PortBusy`，绝不静默共存 |
 | `watcher.py` | 常驻守护、单实例锁(8766)、服务保活、日志 |
 | `show_overlay.py/.bat` | 一键唤起（服务 + 浮窗 + 守护），打印窗口矩形 |
 | `selfcheck.py` | 一键体检（只读）：服务/数据/浏览器/中文 OCR/客户端/浮窗/联网 7 项，每项不通过给「怎么办」，结尾提示截图回传；发行包里配 `体检.bat` |
@@ -277,6 +278,7 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 | 浮窗图标整面空白，且启动「正在同步」要等 68 秒才就绪 | **环境问题**：Windows 系统代理指向 `127.0.0.1:7897`（Clash）但 Clash 没在运行。浮窗的外链图片请求全被秒拒；Python 的 urllib 在 Windows 上也沿用系统代理，`fetch_json` 每个文件都要重试到超时才回落旧缓存。`127.*` 在代理例外里，所以页面本身能打开，只有外链挂 | 代码侧兜底（不改用户系统设置）：`datafeed._open` 连接层失败自动直连 + 到期 TCP 探测；图标改走本地 `/api/icon` 转发并落盘，浮窗不再依赖浏览器的代理状态。根因仍要用户自己处理：开 Clash 或在系统设置里关掉代理 |
 | 代理失效回退直连后，第二次尝试仍连到坏代理 | urllib 的 `ProxyHandler.proxy_open` 会**原地改写**请求对象（`host` 换成代理、补隧道目标），复用同一个 `Request` 直连等于又走了一遍代理 | `_open(url, headers, timeout)` 每次尝试都新建 `Request`，不接收外部传进来的请求对象 |
 | 直连期到期后首个请求卡满超时（黑洞型代理） | 到期后直接让业务请求去撞代理，端口不回包就等满 25s（图标 10s），并发的一批图标各等一次 | `_window_expired`：到期后单线程做 ≤1.5s TCP 端口探测，其余请求等探测结果；8 个并发图标请求从 8×10s 降到 1.7s |
+| **浮窗里显示的是完全不相干的网页（LOTUS 汽车 3D 展示）** | **端口被别的程序抢占**：`app.py` 用 `ThreadingHTTPServer`，Python 的 `HTTPServer` 默认 `allow_reuse_address = 1` → Windows 上等于 `SO_REUSEADDR`，**允许另一个进程同时绑定同一端口而不报错**。Trae 的 AI 助手先起了 `python -m http.server 8765`（临时目录里的 LOTUS 展示页），`app.py` 照样"启动成功"，但所有请求都被对方接走；`watcher` / `show_overlay` 探测 `/api/health` 拿到 404 又误判"服务没起来"，而进程还活着所以不重启 → 全程静默卡死、零提示 | 第十七轮：新增 `portguard.py`。① `/api/health` 返回 `{"ok":true,"app":"aram-assistant"}` 作为身份标记，`probe()` 据此区分 free / self / foreign（不看"端口有没有人应答"，静态服务器对未知路径就是 404）；② `ExclusiveHTTPServer` 关掉 `allow_reuse_address` 并设 `SO_EXCLUSIVEADDRUSE`（两者互斥，必须都改），被占时 `make_server()` 抛 `PortBusy`；③ `app.py` 启动先探测，是自己的实例就开控制台、是别人的程序就明确报错退出（退出码 3）并写 `data/port_conflict.log`；④ `watcher` 遇到 foreign 只提示一次、不再每 5 秒刷 `app.py` 进程；⑤ `show_overlay` / `selfcheck` 改用 `probe()`，不再把别人的服务误报成"助手正在运行" |
 
 ---
 
@@ -547,12 +549,31 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
 - 发行包重建：51 文件 / 10.81 MB / testzip OK；包内四个 bat 全部 CRLF（纯 LF = 0）；全新目录解压后**实跑** `体检.bat` 通过。
 
 
+**2026-12-18 第十七轮（浮窗里显示 LOTUS 汽车页 → 8765 被别的程序抢占）**
+- 现象：用户截图里浮窗显示的是「LOTUS EMEYA 2026 款 3D 展示」，不是助手面板。
+- 排查：`netstat` 发现 8765 上**两个进程同时 LISTENING** —— Trae 的 AI 助手 19:17 起的 `python -m http.server 8765`（`C://Users//54187//Documents//Trae-CN//temp_20261218_02`，PID 47276），和守护 19:37 拉起的 `app.py`（PID 53532）。`curl /api/health` 连续 6 次全 404，`/` 返回 200 且是 LOTUS 页面。
+- 根因：`ThreadingHTTPServer` 继承 `HTTPServer.allow_reuse_address = 1`，Windows 上等于 `SO_REUSEADDR` —— **允许别的进程同时绑定同一端口而不报错**。助手"启动成功"却收不到任何请求；`watcher` / `show_overlay` 探测 `/api/health` 得 404 又误判"服务没起来"，但进程还活着所以不重启 → 全程静默、零提示。
+- 修复（新增 `portguard.py`，改动 app.py / watcher.py / show_overlay.py / selfcheck.py）：
+  1. `/api/health` 加身份标记 `{"ok":true,"app":"aram-assistant"}`；`probe()` 据此区分 free / self / foreign（不靠"端口有没有人应答"，静态服务器对未知路径就是 404）。
+  2. `ExclusiveHTTPServer`：`allow_reuse_address = False` + `SO_EXCLUSIVEADDRUSE`（两者互斥，必须都改）；`make_server()` 对"探测 free 却 bind 失败"（TIME_WAIT）做 6 次退避重试，被占则抛 `PortBusy`。
+  3. `app.py` 启动先探测：self → 开已有控制台；foreign → 打印并写 `data/port_conflict.log`，退出码 3（pythonw 无控制台，所以必须落文件）。
+  4. `watcher` 遇到 foreign 只提示一次、`proc = None`，不再每 5 秒刷 `app.py` 进程。
+  5. `show_overlay` / `selfcheck` 改用 `probe()`，不再把别人的服务误报成"助手正在运行"。
+- 实测验证（全部通过）：
+  - 冲突检测：模拟抢占者占 8791 → `probe` = foreign、`make_server` 正确抛 `PortBusy(kind=foreign)`。
+  - 独占生效：自己独占 8792 后，第二个 socket 再 bind → `WinError 10048` 被拒。
+  - 空闲探测：8793 → free。
+  - 真实场景：占住 8765 后跑 `app.py` → 明确报错并退出码 3，`data/port_conflict.log` 有记录。
+  - 守护行为：新守护遇到 foreign 只写一条日志、`app.py` 进程数 0；撤掉抢占者后 18 秒内自动拉回服务，`probe` = self。
+  - 回归：重启后 `selfcheck.py` 12 项全绿（服务/数据/浏览器/OCR/客户端/显示模式/置顶/标题栏/位置/浮窗/联网）。
+
 ---
 
 ## 13. 故障排查速查
 
 | 症状 | 先查 |
 |---|---|
+| **浮窗里显示的是完全不相干的网页** | 端口 8765 被别的程序抢了（第十七轮已加防护，正常不会再发生）。确认：`curl 127.0.0.1:8765/api/health` 应返回 `{"ok":true,"app":"aram-assistant"}`；看 `data/port_conflict.log` 有没有冲突记录、`data/watcher.log` 有没有「端口 8765 被其他程序占用」。常见元凶是别的 AI 工具随手起的 `python -m http.server 8765`，用 `netstat -ano | findstr :8765` 找到 PID 后结束它，守护会在 5 秒内自动拉回助手 |
 | 完全看不到浮窗 | 端口 8765/8766 是否占用 → 没跑就双击桌面启动器 |
 | 自检里 LCU 红点 | 看 `source`/错误文字；确认客户端已登录进大厅；必要时点「重连客户端」 |
 | 浮窗在游戏后面 | 看 Z 序；确认 `topmost_loop` 在跑；仍不行改游戏「窗口化」 |

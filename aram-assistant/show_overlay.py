@@ -16,6 +16,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+import portguard  # noqa: E402
+
 URL = "http://127.0.0.1:8765"
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -35,8 +37,9 @@ def api(path, payload=None, timeout=3):
 
 
 def service_up():
+    """端口上是不是我们自己的助手（不能只看"有没有人应答"）。"""
     try:
-        return api("/api/health", timeout=1.5).get("ok", False)
+        return portguard.probe(8765, timeout=1.5) == portguard.SELF
     except Exception:
         return False
 
@@ -69,7 +72,16 @@ def ensure_watcher():
 def main():
     print("ARAM 助手 · 一键唤起")
     ensure_watcher()
-    if not service_up():
+
+    kind = portguard.probe(8765)
+    if kind == portguard.FOREIGN:
+        print("")
+        print("!! 端口 8765 被其他程序占用，助手起不来。")
+        print("   占用方不是 ARAM 助手（常见元凶：别的工具起的 `python -m http.server 8765`）。")
+        print("   请关掉那个程序，或在任务管理器里结束它，再重新双击本脚本。")
+        return 3
+
+    if kind != portguard.SELF:
         print("正在启动本地服务 ...")
         pyw = Path(sys.executable).with_name("pythonw.exe")
         exe = str(pyw if pyw.is_file() else sys.executable)
