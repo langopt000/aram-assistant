@@ -25,7 +25,7 @@
   "shopInterval": 2.0,
   "shopGrace": 4.5,
   "offerGrace": 10.0,
-  "offerMinTextH": 0.006755,
+  "offerMinTextH": 0.006,
   "autoRecord": true,
   "chatRegion": [
     0.0,
