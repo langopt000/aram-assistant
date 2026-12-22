@@ -295,8 +295,9 @@ body.compact #buildNotes,body.compact #counterBox,body.compact #ocrDebug,body.co
 body.compact #buildHead .kv:nth-child(n+3){display:none}
 body.compact.phase-game:not(.has-offer) #augHint{display:none}
 body.compact.phase-game:not(.has-offer) #selectedChips{display:flex}
-/* 进游戏后不再显示英雄选择；去掉评分条/OCR 状态等杂讯 */
-body.compact.phase-game #cardChamp{display:none}
+/* 进游戏后只收起备选席与按钮，保留当前英雄的梯队 / 胜率 / 排名（对局中最常被问的就是这个） */
+body.compact.phase-game #benchList{display:none}
+body.compact.phase-game #cardChamp .hd h2:after{content:" · 本局英雄";color:var(--muted);font-weight:600}
 body.compact .score{display:none}
 body.compact #ocrTag{display:none}
 .build-why{padding:7px 9px;font-size:11px;line-height:1.5;color:var(--muted);border-bottom:1px solid var(--line)}
@@ -975,7 +976,8 @@ function render(){
   setHTML('selectedChips', sel.length ? '<span class="mini" style="width:100%">已选海克斯（出装据此重算）</span>'+sel.map(a=>{
     const id = String(a.id);
     const cin = freshMark(chipInAt, id, !lastChipIds.has(id), now, 420);
-    return '<span class="chip'+(cin?' in':'')+(pendingSel.has(id)?' pending':'')+'">'+esc(a.name)+(a.auto?' <span class="mini">自动</span>':'')+' '+badge(a.globalTier||a.tier)+'<x onclick="dropAug(\''+esc(id)+'\')">×</x></span>';
+    const gwr = a.globalWinRate!=null ? p1(a.globalWinRate) : (a.winRate!=null ? p1(num(a.winRate)*100) : '');
+    return '<span class="chip'+(cin?' in':'')+(pendingSel.has(id)?' pending':'')+'">'+esc(a.name)+(a.auto?' <span class="mini">自动</span>':'')+' '+badge(a.globalTier||a.tier)+(gwr?' <span class="inline-wr '+(num(a.winRate)>=0.5?'pos':'neg')+'">'+gwr+'</span>':'')+'<x onclick="dropAug(\''+esc(id)+'\')">×</x></span>';
   }).join('') : '');
   lastChipIds = new Set(sel.map(a=>String(a.id)));
   for(const id of Array.from(chipInAt.keys())) if(!lastChipIds.has(id)) chipInAt.delete(id);

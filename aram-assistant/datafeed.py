@@ -201,9 +201,59 @@ def _http(path, timeout=25):
     url = BASE + "/" + path.lstrip("/")
     with _open(url, _HEADERS, timeout) as resp:
         raw = resp.read()
-        if resp.headers.get("Content-Encoding") == "gzip":
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+        if enc == "gzip":
             raw = gzip.decompress(raw)
+        elif enc == "zstd":
+            raw = _zstd_decompress(raw)
+        elif enc == "br":
+            raw = _brotli_decompress(raw)
     return raw
+
+
+def _zstd_decompress(raw):
+    """上游 CDN 现在无视 Accept-Encoding 强制返回 zstd（2026-12 起），必须本地解压。
+
+    优先用 zstandard；没有就退到 Python 3.14+ 标准库 compression.zstd；再没有就明确报错，
+    免得把二进制当 UTF-8 解出「'utf-8' codec can't decode byte 0xb5」这种看不出原因的错。
+    """
+    try:
+        import zstandard
+    except ImportError:
+        pass
+    else:
+        import io
+        # 流式读取：CDN 给的是完整帧，zstandard 也能直接解；用流式接口兼容多帧拼接
+        with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw)) as r:
+            return r.read()
+    try:
+        from compression import zstd as _stdlib_zstd
+    except ImportError:
+        pass
+    else:
+        return _stdlib_zstd.decompress(raw)
+    raise RuntimeError(
+        "上游返回 zstd 压缩内容，但本机没有 zstd 解压库；请执行 python -m pip install zstandard"
+    )
+
+
+def _brotli_decompress(raw):
+    """上游对部分文件（英雄单海克斯详情等）返回 br 压缩，同样需要本地解压。"""
+    try:
+        import brotli
+    except ImportError:
+        pass
+    else:
+        return brotli.decompress(raw)
+    try:
+        from compression import brotli as _stdlib_brotli
+    except ImportError:
+        pass
+    else:
+        return _stdlib_brotli.decompress(raw)
+    raise RuntimeError(
+        "上游返回 brotli 压缩内容，但本机没有 brotli 解压库；请执行 python -m pip install brotli"
+    )
 
 
 def net_status():
