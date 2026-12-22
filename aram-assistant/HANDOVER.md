@@ -133,6 +133,8 @@ ARAMKit 公开 JSON (data.aramkit.cn)
 - 中文资源：`{resourcePath}/zh-CN/resources/{champions|augments|items|archetypes|roles}.json`
   （同时抓 `en-US` 的 augment 名做 OCR 别名，兼容英文客户端）
 - 图标：资源里的 `icon` 字段拼 `https://data.aramkit.cn/`
+- **传输编码（第十八轮踩坑）**：CDN 自 2026-12 起**无视 `Accept-Encoding`**，按文件强制返回 `zstd`（排行/详情）或 `br`（部分 `champion-details/*-single-augments.json`）。请求头里写 `gzip` / `identity` / 空都一样。`_http()` 必须按响应头 `Content-Encoding` 分派 gzip / zstd / br，缺库时抛带 `pip install` 指引的错（`zstandard`、`brotli`；Python 3.14+ 可退标准库 `compression.zstd` / `compression.brotli`）。发行包的嵌入式 runtime 是 3.11，需把 cp311 的 `.pyd` 放进 `runtime/Lib/site-packages/` 并在 `python311._pth` 追加一行 `Lib/site-packages`。
+  症状很有迷惑性：解码失败信息是 `'utf-8' codec can't decode byte 0xb5 in position 1`（zstd）或 `0xa3`（br），看起来像编码问题，其实是压缩没解。旧磁盘缓存未过期时一切正常，**缓存一过期就大面积变空**（出装步骤 0 条、`items`/`builds` 全空），所以是「用着用着突然没了」而不是启动就坏。
 - 缓存：按 URL 的 SHA1 存 `data/cache/`，排行 6h、详情/资源 24h、版本 12h；断网时回退过期缓存。
   另有一层**进程内 memo**（`fetch_json` 的 `_MEM`）：TTL 内直接返回已解析对象。加它是为了让 1.2s 轮询不必反复 `json.loads` 1.6MB 的英雄详情。
 
@@ -567,12 +569,33 @@ WMI 读 `LeagueClientUx.exe` 的 `CommandLine` / `ExecutablePath` 常返回空�
   - 守护行为：新守护遇到 foreign 只写一条日志、`app.py` 进程数 0；撤掉抢占者后 18 秒内自动拉回服务，`probe` = self。
   - 回归：重启后 `selfcheck.py` 12 项全绿（服务/数据/浏览器/OCR/客户端/显示模式/置顶/标题栏/位置/浮窗/联网）。
 
+**2026-12-22 第十八轮（海克斯助手不显示分级/胜率 + 出装整块「待计算」）**
+- 现象：用户报「不显示分级胜率这些了」。浮窗展开后**英雄卡片整块消失**，已选海克斯只剩名字 + S 徽章；出装那块显示「待计算 / 先确定英雄」。
+- 排查（后端数据是好的，问题分两层）：
+  1. `/api/state` 里 `champion.tier=S / winRate=0.5439`、`selectedAugments[].tier=S / globalWinRate=56.1` 全都有值 → 数据层正常。
+  2. `datafeed` 直连验证：`augment_rankings().all` 235 行、`champion_rankings()` 173 行，字段齐全 → 上游排行没问题。
+  3. 但 `champion_single_augments()` / `champion_detail()` 对**所有英雄都返回空**（157/236/350 全是 `items 0 / builds 0`）。强制刷新报 `'utf-8' codec can't decode byte 0xb5 in position 1`。
+  4. 打印响应头：`Content-Encoding: zstd`（157）/ `br`（350）。分别试 `Accept-Encoding: gzip / identity / gzip, deflate / 空` —— **CDN 全都无视，一律回 zstd**。
+- 根因：上游 CDN 自 2026-12 起按文件强制返回 zstd / br，`_http()` 只处理 gzip。旧磁盘缓存未过期时一切正常，缓存一过期就大面积变空 —— 所以表现为「用着用着突然没了」。
+- 修复：
+  1. `datafeed._http()` 按 `Content-Encoding` 分派 gzip / zstd / br；新增 `_zstd_decompress()`（zstandard → 标准库 `compression.zstd` 兜底）与 `_brotli_decompress()`（brotli → `compression.brotli` 兜底），缺库时抛带 `pip install` 指引的明确错误，不再把二进制当 UTF-8 解出看不出原因的错。
+  2. `ui/index.html`：`body.compact.phase-game #cardChamp{display:none}` 改为只隐藏 `#benchList`，本局英雄的梯队/胜率/排名恢复显示（卡片标题加「· 本局英雄」后缀）；已选海克斯 chip 补 `inline-wr` 全局胜率。
+  3. 发行包：cp311 的 `zstandard` / `brotli` `.pyd` 放进 `runtime/Lib/site-packages/`，`python311._pth` 追加 `Lib/site-packages`。
+- 实测验证（全部通过）：
+  - 修复后：157 → `items 124 / builds 119`，350 → `105 / 78`，236 → `132 / 132`；`champion_detail` 7 个键。
+  - 重启服务后 `/api/state`：`ready=true`、`build.steps` 8 步、`archetype=功能`，notes 含敌方阵容建议（不再「待计算」）。
+  - 浮窗展开截图确认：英雄行「悠米 S 54.4% 当前 · 魔法猫咪 · #9 · 辅助/法师」，已选 chip「迷人蝴蝶 S 56.1%」。
+  - 发行包自检：用 `dist/ARAM助手/runtime/python.exe` 直接跑 datafeed，157 → 124/119、排行 235 行，嵌入式 runtime 可用。
+  - 依赖：`pip install zstandard brotli`（开发环境 Python 3.13）。
+
 ---
 
 ## 13. 故障排查速查
 
 | 症状 | 先查 |
 |---|---|
+| **出装整块「待计算」、英雄详情/出装样本全空，但排行正常** | 第十八轮：上游 CDN 改用 zstd/br 压缩。`datafeed._http` 已按 `Content-Encoding` 分派；报 `zstandard`/`brotli` 缺库就 `python -m pip install zstandard brotli`（发行包用户确认 `runtime/Lib/site-packages/` 里有 cp311 的 `.pyd`，且 `python311._pth` 含 `Lib/site-packages`）。直接验证：`python -c "import datafeed;d=datafeed.AramData('high');print(len(d.champion_single_augments('157')['items']))"` 应为非 0 |
+| **对局中浮窗里看不到本局英雄的梯队/胜率** | 第十八轮已修：原来是 `body.compact.phase-game #cardChamp{display:none}` 整块隐藏，现改为只收 `benchList`；已选海克斯 chip 也补了全局胜率 |
 | **浮窗里显示的是完全不相干的网页** | 端口 8765 被别的程序抢了（第十七轮已加防护，正常不会再发生）。确认：`curl 127.0.0.1:8765/api/health` 应返回 `{"ok":true,"app":"aram-assistant"}`；看 `data/port_conflict.log` 有没有冲突记录、`data/watcher.log` 有没有「端口 8765 被其他程序占用」。常见元凶是别的 AI 工具随手起的 `python -m http.server 8765`，用 `netstat -ano | findstr :8765` 找到 PID 后结束它，守护会在 5 秒内自动拉回助手 |
 | 完全看不到浮窗 | 端口 8765/8766 是否占用 → 没跑就双击桌面启动器 |
 | 自检里 LCU 红点 | 看 `source`/错误文字；确认客户端已登录进大厅；必要时点「重连客户端」 |
